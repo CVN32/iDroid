@@ -208,7 +208,7 @@ static int port_set_rounds(int rounds) {
       return 1;
   }
   for (int k = 0; k < 8; ++k) mach_port_destruct(mach_task_self(), members[k], -1, 0);
-  mach_port_destruct(mach_task_self(), set, 0, 0);
+  mach_port_mod_refs(mach_task_self(), set, MACH_PORT_RIGHT_PORT_SET, -1);
   return 0;
 }
 

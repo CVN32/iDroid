@@ -27,6 +27,11 @@ if [ -x "$CXX" ]; then
     tests/host/stattest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/stattest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/xattrtest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/xattrtest
+  # ipctest drives ipc.cpp with the rest of the kernel linked in (all but main.cpp).
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Ikernel \
+    tests/host/ipctest.cpp $(ls kernel/*.cpp | grep -v '^kernel/main.cpp$') kernel/entry.S \
+    -o build/host/ipctest
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
   echo "test-host.sh: no NDK ($NDK)" >&2
   exit 1
@@ -47,13 +52,15 @@ fi
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
   chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest
+  [ -f build/host/ipctest ] && chmod 755 build/host/ipctest && build/host/ipctest
   build/host/pathtest
   build/host/fdtest
   build/host/stattest
   build/host/xattrtest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/ipctest /data/local/tmp/idroid/ >/dev/null
+adb shell /data/local/tmp/idroid/ipctest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
 adb shell /data/local/tmp/idroid/stattest

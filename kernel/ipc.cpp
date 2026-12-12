@@ -50,6 +50,12 @@ struct Desc {
   uint8_t* rights;
   uint64_t guard_ctx;
   uint16_t guard_flags;
+  // Copyin's own (stage_msg to copyin_rights): the name and disposition the sender gave a port
+  // descriptor (OOL ports: the disposition of all of them), and the sender's address of
+  // out-of-line memory, which it may ask to have deallocated.
+  uint32_t name;
+  uint8_t disp;
+  uint64_t src;
 };
 
 struct Msg {
@@ -1069,20 +1075,24 @@ struct DeallocList {
   }
 };
 
-uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
-                    Msg** out, DeallocList* deallocs = nullptr) {
-  Msg* m = shm::make<Msg>();
+// Phase 1 of copyin (before g->lock): the message's bytes from the sender's buffer into the
+// arena: its descriptors (port names and dispositions as the sender wrote them), out-of-line
+// data and port-name arrays, and its body. Nothing of a port is touched: the copies, which
+// grow with the message, are made without the lock every message of every process takes.
+// A message found malformed is staged up to that point; phase 2 takes the rights of what came
+// before it, as a send of it always did, and then destroys the message.
+struct Staged {
+  Msg* m = nullptr;
+  uint32_t ndesc = 0;   // descriptors staged (their storage is the message's)
+  uint32_t upto = 0;    // phase 2 takes the rights of descriptors [0, upto)
+  uint64_t err = MACH_MSG_SUCCESS;  // the send fails with this after them
+};
+
+Staged stage_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t id) {
+  Staged st;
+  Msg* m = st.m = shm::make<Msg>();
   m->bits = bits & 0x80000000u;
   m->id = id;
-  m->sender_pid = g->tasks[g_task].pid;
-  m->sender_uid = proc::cred().euid;
-  m->sender_gid = proc::cred().egid;
-  uint32_t local_disp = (bits >> 8) & 0x1F;
-  if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
-    shm::free(m);
-    return MACH_SEND_INVALID_RIGHT;
-  }
-  if (local && m->reply_right == R_NONE) m->reply_right = result_type(local_disp);
   const uint8_t* p = buf + 24;
   const uint8_t* end = buf + size;
   if (bits & 0x80000000u) {
@@ -1090,83 +1100,136 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
     memcpy(&count, p, 4);
     p += 4;
     if (count > 1024) {
-      destroy_msg(m);
-      return MACH_SEND_INVALID_DATA;
+      st.err = MACH_SEND_INVALID_DATA;  // before any descriptor: only the reply right is taken
+      return st;
     }
     m->descs = shm::make<Desc>(count ? count : 1);
     for (uint32_t i = 0; i < count; ++i) {
       Desc& d = m->descs[i];
       d.type = p[11];
       if (d.type == 0) {
-        uint32_t name;
-        memcpy(&name, p, 4);
-        if (!copyin(name, p[10], &d.port, &d.right)) {
-          m->ndesc = i;
-          destroy_msg(m);
-          return MACH_SEND_INVALID_RIGHT;
-        }
-        if (d.right == R_NONE) d.right = result_type(p[10]);
+        memcpy(&d.name, p, 4);
+        d.disp = p[10];
         p += 12;
       } else if (d.type == 4) {
-        uint32_t name;
         memcpy(&d.guard_ctx, p, 8);
         memcpy(&d.guard_flags, p + 8, 2);
-        memcpy(&name, p + 12, 4);
-        copyin(name, p[10], &d.port, &d.right);
-        if (d.right == R_NONE) d.right = result_type(p[10]);
+        memcpy(&d.name, p + 12, 4);
+        d.disp = p[10];
         p += 16;
       } else if (d.type == 1 || d.type == 3) {
-        uint64_t addr;
         uint32_t sz;
-        memcpy(&addr, p, 8);
+        memcpy(&d.src, p, 8);
         memcpy(&sz, p + 12, 4);
         d.dealloc = p[8];
         d.copy = p[9];
         d.size = sz;
         if (sz) {
           d.data = static_cast<uint8_t*>(shm::alloc(sz));
-          memcpy(d.data, reinterpret_cast<void*>(addr), sz);
-          if (d.dealloc) {
-            if (deallocs) deallocs->add(addr, sz);
-            else vm::deallocate(addr, sz);
-          }
+          memcpy(d.data, reinterpret_cast<const void*>(d.src), sz);
         }
         p += 16;
       } else if (d.type == 2) {
-        uint64_t addr;
         uint32_t cnt;
-        memcpy(&addr, p, 8);
+        memcpy(&d.src, p, 8);
         memcpy(&cnt, p + 12, 4);
         d.dealloc = p[8];
+        d.disp = p[10];
         d.count = cnt;
-        d.ports = shm::make<uint32_t>(cnt ? cnt : 1);
+        d.ports = shm::make<uint32_t>(cnt ? cnt : 1);  // names here; port ids after phase 2
         d.rights = shm::make<uint8_t>(cnt ? cnt : 1);
-        const uint32_t* nm = reinterpret_cast<const uint32_t*>(addr);
-        for (uint32_t k = 0; k < cnt; ++k) {
-          copyin(nm[k], p[10], &d.ports[k], &d.rights[k]);
-          if (d.rights[k] == R_NONE) d.rights[k] = result_type(p[10]);
-        }
-        if (d.dealloc && cnt) {
-          if (deallocs) deallocs->add(addr, cnt * 4ull);
-          else vm::deallocate(addr, cnt * 4ull);
-        }
+        if (cnt) memcpy(d.ports, reinterpret_cast<const void*>(d.src), cnt * 4ull);
         p += 16;
       } else {
-        m->ndesc = i;
-        destroy_msg(m);
-        return MACH_SEND_INVALID_DATA;
+        st.upto = i;
+        st.err = MACH_SEND_INVALID_DATA;
+        return st;
       }
-      m->ndesc = i + 1;
+      st.ndesc = i + 1;
     }
   }
+  st.upto = st.ndesc;
   if (p > end) {
-    destroy_msg(m);
-    return MACH_SEND_INVALID_DATA;
+    st.err = MACH_SEND_INVALID_DATA;  // after every descriptor's rights
+    return st;
   }
   m->body_len = static_cast<uint32_t>(end - p);
   if (m->body_len) {
     m->body = static_cast<uint8_t*>(shm::alloc(m->body_len));
     memcpy(m->body, p, m->body_len);
+  }
+  return st;
+}
+
+// Frees what phase 1 staged for descriptors [from, ndesc) of m, whose rights were never taken.
+void free_staged_descs(Msg* m, uint32_t from, uint32_t ndesc) {
+  for (uint32_t i = from; i < ndesc; ++i) {
+    Desc& d = m->descs[i];
+    shm::free(d.data);
+    shm::free(d.ports);
+    shm::free(d.rights);
+    d.data = nullptr;
+    d.ports = nullptr;
+    d.rights = nullptr;
+  }
+}
+
+// A staged message that never reached phase 2 (its destination was bad, or a kernel object's).
+void discard_staged(Staged& st) {
+  if (!st.m) return;
+  free_staged_descs(st.m, 0, st.ndesc);
+  shm::free(st.m->descs);
+  shm::free(st.m->body);
+  shm::free(st.m);
+  st.m = nullptr;
+}
+
+// Phase 2 of copyin (under g->lock): the rights the message carries out of this task's space,
+// in the order a send always took them: the reply right, then each descriptor's. The sender's
+// out-of-line memory to deallocate goes on `deallocs`, run after g->lock is released. On
+// failure the message is destroyed (the rights taken so far with it) and *out stays unset.
+uint64_t copyin_rights(Staged& st, uint32_t bits, uint32_t local, Msg** out, DeallocList* deallocs) {
+  Msg* m = st.m;
+  st.m = nullptr;  // the message is this phase's: it ends enqueued or destroyed
+  m->sender_pid = g->tasks[g_task].pid;
+  m->sender_uid = proc::cred().euid;
+  m->sender_gid = proc::cred().egid;
+  uint32_t local_disp = (bits >> 8) & 0x1F;
+  if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
+    st.m = m;
+    discard_staged(st);
+    return MACH_SEND_INVALID_RIGHT;
+  }
+  if (local && m->reply_right == R_NONE) m->reply_right = result_type(local_disp);
+  for (uint32_t i = 0; i < st.upto; ++i) {
+    Desc& d = m->descs[i];
+    if (d.type == 0) {
+      if (!copyin(d.name, d.disp, &d.port, &d.right)) {
+        m->ndesc = i;
+        free_staged_descs(m, i, st.ndesc);
+        destroy_msg(m);
+        return MACH_SEND_INVALID_RIGHT;
+      }
+      if (d.right == R_NONE) d.right = result_type(d.disp);
+    } else if (d.type == 4) {
+      copyin(d.name, d.disp, &d.port, &d.right);
+      if (d.right == R_NONE) d.right = result_type(d.disp);
+    } else if (d.type == 1 || d.type == 3) {
+      if (d.size && d.dealloc) deallocs->add(d.src, d.size);
+    } else if (d.type == 2) {
+      for (uint32_t k = 0; k < d.count; ++k) {
+        const uint32_t name = d.ports[k];
+        copyin(name, d.disp, &d.ports[k], &d.rights[k]);
+        if (d.rights[k] == R_NONE) d.rights[k] = result_type(d.disp);
+      }
+      if (d.dealloc && d.count) deallocs->add(d.src, d.count * 4ull);
+    }
+    m->ndesc = i + 1;
+  }
+  if (st.err) {
+    free_staged_descs(m, st.upto, st.ndesc);
+    destroy_msg(m);
+    return st.err;
   }
   *out = m;
   return MACH_MSG_SUCCESS;
@@ -2537,32 +2600,55 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
                      uint64_t reply_notifier) {
-  IpcHold h;
-  const uint32_t notifier = port_for_key(reply_notifier);
-  uint32_t dest_id;
-  uint8_t right;
-  if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead) {
-    drop_send(notifier);
-    return MACH_SEND_INVALID_DEST;
-  }
   uint32_t bits, id;
   memcpy(&bits, msg, 4);
   memcpy(&id, msg + 20, 4);
-  Msg* m;
-  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
-  if (r) {
-    drop_send(notifier);
-    return r;
+  bits &= ~0x1F1Fu;
+  Staged st = stage_msg(msg, size, bits, id);
+  DeallocList deallocs;
+  uint64_t r = MACH_MSG_SUCCESS;
+  {
+    IpcHold h;
+    const uint32_t notifier = port_for_key(reply_notifier);
+    uint32_t dest_id;
+    uint8_t right;
+    if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead) {
+      drop_send(notifier);
+      discard_staged(st);
+      r = MACH_SEND_INVALID_DEST;
+    } else {
+      Msg* m;
+      r = copyin_rights(st, bits, 0, &m, &deallocs);
+      if (r) {
+        drop_send(notifier);
+      } else {
+        m->sender_pid = 0;
+        m->sender_uid = m->sender_gid = 0;
+        m->dest_right = right;
+        if (notifier) {
+          m->descs[0].port = notifier;
+          m->starts_io_interest = true;
+        }
+        enqueue(dest_id, m);
+      }
+    }
   }
-  m->sender_pid = 0;
-  m->sender_uid = m->sender_gid = 0;
-  m->dest_right = right;
-  if (notifier) {
-    m->descs[0].port = notifier;
-    m->starts_io_interest = true;
-  }
-  enqueue(dest_id, m);
-  return MACH_MSG_SUCCESS;
+  deallocs.run();
+  return r;
+}
+
+// Before g->lock: whether `name` looks like a send right to a kernel object in this task.
+// Read without the lock (another thread may be changing the entry), it only says whether to
+// stage the message first; mach_msg looks again under the lock.
+// Read without the lock, so it can be wrong; mach_msg checks again under the lock. Sound only
+// while the name and port tables never move (they are fixed arrays in the shared arena).
+bool kobj_hint(uint32_t name) {
+  const Entry* e = entry(name);
+  if (!e) return false;
+  const uint32_t id = __atomic_load_n(&e->port, __ATOMIC_RELAXED);
+  if (id == 0 || id >= kMaxPorts) return false;
+  return __atomic_load_n(reinterpret_cast<const uint8_t*>(&g->ports[id].kind), __ATOMIC_RELAXED) ==
+         static_cast<uint8_t>(Kind::kKobj);
 }
 
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
@@ -2573,12 +2659,17 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     uint64_t kdata = 0;
     uint64_t send_err = MACH_MSG_SUCCESS;
     DeallocList deallocs;
+    // The bytes are copied in before the lock (a kernel object's message is read in place by
+    // MIG: not copied at all).
+    Staged st;
+    if (!kobj_hint(a.remote)) st = stage_msg(buf, a.send_size, a.bits, a.id);
     {
       IpcHold h;
       Entry* re = entry(a.remote);
       if (re && !re->dead_urefs && re->port != kDead && g->ports[re->port].kind == Kind::kKobj) {
         kind = g->ports[re->port].kobj;
         kdata = g->ports[re->port].kobj_data;
+        discard_staged(st);  // the hint was wrong: the entry changed meanwhile
       } else {
         uint32_t dest_id;
         uint8_t right;
@@ -2589,9 +2680,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                !de ? "no such name" : de->dead_urefs ? "dead name" : "no send right",
                de ? de->was_port : 0);
           send_err = MACH_SEND_INVALID_DEST;
+          discard_staged(st);
         } else {
           Msg* m;
-          send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
+          if (!st.m) st = stage_msg(buf, a.send_size, a.bits, a.id);  // the hint was wrong
+          send_err = copyin_rights(st, a.bits, a.local, &m, &deallocs);
           if (!send_err) {
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
             enqueue(dest_id, m);
