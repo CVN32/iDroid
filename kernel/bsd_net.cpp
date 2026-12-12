@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,7 +27,9 @@
 #include "kevent.h"
 #include "log.h"
 #include "memobj.h"
+#include "netstate.h"
 #include "path.h"
+#include "signals.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -40,7 +44,11 @@ template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
-constexpr uint32_t kInterfaceIndex = 4;
+// The interfaces Network.framework is told of: lo0 (1), pdp_ip0 (cellular) and en0 (Wi-Fi or
+// Ethernet), as on the phone. Which of the last two carries traffic is the host's network
+// (kernel/netstate.h).
+constexpr uint32_t kInterfaceIndex = 4;  // en0
+constexpr uint32_t kCellularIndex = 3;   // pdp_ip0
 constexpr int kIpOutIf = 0x25e0;
 
 // Tracks inert PF_SYSTEM control socketpairs so blocking sends cannot hang if their
@@ -362,6 +370,164 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
   return Sys::ok(r);
 }
 
+// A UDP connect selects a route without sending any packets.
+bool ipv4_route() {
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = htons(80);
+  dst.sin_addr.s_addr = htonl(0xc0000201);
+  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
+  close(fd);
+  return ok;
+}
+
+// XNU's interface functional types (IFRTYPE_FUNCTIONAL_*) and NECP interface flags.
+constexpr uint32_t kFunctionalLoopback = 1, kFunctionalWired = 2, kFunctionalWifi = 3, kFunctionalCellular = 5;
+constexpr uint32_t kInterfaceFlags = 0x1400;
+constexpr uint32_t kInterfaceExpensive = 0x0001;  // NECP_INTERFACE_FLAG_EXPENSIVE
+
+// The path traffic takes now: whether there is one and over which interface. Without a
+// report from the host (no app, --no-network-link) it is en0 as Wi-Fi wherever the host
+// has an IPv4 route, as before the network link.
+struct NetPath {
+  bool up;
+  uint32_t index;       // en0 or pdp_ip0
+  uint32_t functional;  // of `index`
+  bool expensive;
+  uint32_t generation;  // the interfaces' generation: changes with the network
+};
+
+NetPath current_path() {
+  netstate::Report r{};
+  const uint32_t gen = netstate::current(&r);
+  if (!gen) return {ipv4_route(), kInterfaceIndex, kFunctionalWifi, false, 1};
+  NetPath p{false, kInterfaceIndex, kFunctionalWifi, r.metered != 0, gen};
+  switch (r.transport) {
+    case netstate::kCellular:
+      p.index = kCellularIndex;
+      p.functional = kFunctionalCellular;
+      p.expensive = true;
+      break;
+    case netstate::kEthernet: p.functional = kFunctionalWired; break;
+    default: break;  // Wi-Fi, and what has no interface of its own on the phone
+  }
+  // Android's word that a network is up, and a route out of this app over it.
+  p.up = r.connected && ipv4_route();
+  return p;
+}
+
+// The interface traffic goes out on now, without asking for a route.
+uint32_t current_index() {
+  netstate::Report r{};
+  return netstate::current(&r) && r.transport == netstate::kCellular ? kCellularIndex : kInterfaceIndex;
+}
+
+// NECP clients (Network.framework's paths), per process: a necp descriptor (an eventfd here)
+// holds the clients added on it. In XNU a descriptor is readable while one of its clients has
+// a result it has not copied since that result changed; the process then copies it
+// (COPY_UPDATED_RESULT, or COPY_RESULT with no client id for the first such client). A change
+// of the host's network changes every client's result.
+struct NecpClient {
+  int fd;
+  uint8_t id[16];
+  bool unread;   // its result is new or changed since it was last copied
+  bool changed;  // unread because the network changed: what makes the descriptor readable
+};
+std::mutex g_necp_lock;
+std::vector<NecpClient> g_necp_clients;
+bool g_necp_watching = false;
+
+// The descriptor is readable while the network has changed one of its clients' results and
+// that result is not copied yet (g_necp_lock held). A new client's first result does not make
+// it readable: the process copies that itself, and a process that does not would be woken
+// without end.
+void necp_settle(int fd) {
+  for (const NecpClient& c : g_necp_clients)
+    if (c.fd == fd && c.changed) {
+      uint64_t one = 1;
+      (void)!write(fd, &one, sizeof one);  // EAGAIN: already readable
+      return;
+    }
+  uint64_t count;
+  while (read(fd, &count, sizeof count) == sizeof count) {
+  }
+}
+
+// How long a descriptor stays readable after a change if nothing copies its clients' results:
+// a process that never does would otherwise be woken without end.
+constexpr int64_t kNecpUnreadNs = 3'000'000'000;
+
+// Tells this process's NECP descriptors of every change of the host's network.
+void* necp_watch_main(void* arg) {
+  uint32_t seen = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+  bool warned = false;
+  while (true) {
+    netstate::wait_change(seen, -1);
+    netstate::Report r{};
+    const uint32_t now = netstate::current(&r);
+    if (now == seen) continue;
+    seen = now;
+    std::vector<int> fds;
+    {
+      std::lock_guard<std::mutex> hold(g_necp_lock);
+      for (NecpClient& c : g_necp_clients) {
+        c.unread = c.changed = true;
+        if (std::find(fds.begin(), fds.end(), c.fd) == fds.end()) fds.push_back(c.fd);
+      }
+      for (int fd : fds) necp_settle(fd);
+    }
+    if (fds.empty()) continue;
+    // A newer change is the next round's: the wait ends early for it.
+    netstate::wait_change(seen, kNecpUnreadNs);
+    std::lock_guard<std::mutex> hold(g_necp_lock);
+    for (int fd : fds) {
+      bool changed = false;
+      for (NecpClient& c : g_necp_clients)
+        if (c.fd == fd && c.changed) {
+          changed = true;
+          c.changed = false;  // stays unread: its next copy has the new result
+        }
+      if (!changed) continue;
+      uint64_t count;
+      while (read(fd, &count, sizeof count) == sizeof count) {
+      }
+      if (!warned) {
+        ILOG(kMissing, "necp: fd %d left its changed results unread (%s)", fd, g_exe_path);
+        warned = true;
+      }
+    }
+  }
+  return nullptr;
+}
+
+// A client added on fd (g_necp_lock held). Its first result is unread, as in XNU.
+void necp_add_client(int fd, const uint8_t id[16]) {
+  NecpClient c{};
+  c.fd = fd;
+  memcpy(c.id, id, 16);
+  c.unread = true;
+  g_necp_clients.push_back(c);
+  if (g_necp_watching) return;
+  netstate::Report r{};
+  const uint32_t gen = netstate::current(&r);
+  pthread_t thread;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  int err = create_host_thread(&thread, &attr, necp_watch_main, reinterpret_cast<void*>(static_cast<uintptr_t>(gen)));
+  pthread_attr_destroy(&attr);
+  if (err) logf("ikernel: no thread for network changes (errno %d)", err);
+  else g_necp_watching = true;
+}
+
+NecpClient* necp_find(int fd, const uint8_t id[16]) {
+  for (NecpClient& c : g_necp_clients)
+    if (c.fd == fd && !memcmp(c.id, id, 16)) return &c;
+  return nullptr;
+}
+
 Sys open_socket(int domain, int type, int protocol) {
   if (domain == 2 || domain == 30) {
     if ((type != SOCK_STREAM && type != SOCK_DGRAM) ||
@@ -562,7 +728,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
-      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
+      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = current_index();
       else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
     } else {
       if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
@@ -575,21 +741,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   return host(getsockopt(fd, level, opt, gp<void>(a[3]), len));
 }
 
-// A UDP connect selects a route without sending any packets.
-bool ipv4_route() {
-  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return false;
-  sockaddr_in dst{};
-  dst.sin_family = AF_INET;
-  dst.sin_port = htons(80);
-  dst.sin_addr.s_addr = htonl(0xc0000201);
-  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
-  close(fd);
-  return ok;
-}
-
 Sys necp_action(const uint64_t* a) {
-  if (fcntl(static_cast<int>(a[0]), F_GETFD) < 0) return Sys::fail(d::EBADF_);
+  const int fd = static_cast<int>(a[0]);
+  if (fcntl(fd, F_GETFD) < 0) return Sys::fail(d::EBADF_);
   auto* id = gp<uint8_t>(a[2]);
   auto* buf = gp<uint8_t>(a[4]);
   size_t size = a[5];
@@ -603,28 +757,73 @@ Sys necp_action(const uint64_t* a) {
     if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
+    const NetPath path = current_path();
+    netstate::Report r{};
+    const bool reported = netstate::current(&r) != 0;
+    const uint32_t en0_type = path.index == kInterfaceIndex ? path.functional : kFunctionalWifi;
+    const uint32_t en0_flags = kInterfaceFlags | (path.index == kInterfaceIndex && path.expensive ? kInterfaceExpensive : 0);
     Interface iface{};
-    if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
-    else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
-    else return Sys::fail(d::ENOENT_);
+    if (req_index == kInterfaceIndex)
+      iface = {"en0", kInterfaceIndex, path.generation, en0_type, 0, en0_flags, 1500};
+    else if (req_index == kCellularIndex && reported)
+      iface = {"pdp_ip0", kCellularIndex, path.generation, kFunctionalCellular, 0, kInterfaceFlags | kInterfaceExpensive, 1500};
+    else if (req_index == 1)
+      iface = {"lo0", 1, 1, kFunctionalLoopback, 0, 0, 16384};
+    else
+      return Sys::fail(d::ENOENT_);
     memset(buf, 0, size);
     memcpy(buf, &iface, sizeof iface);
     return Sys::ok();
   }
   if (a[3] != 16) return Sys::fail(d::EINVAL_);
   switch (a[1]) {
-    case 1:  // ADD
+    case 1: {  // ADD
       if (!fill_random(id, 16)) return Sys::fail(d::EIO_);
       id[9] &= ~1;
+      std::lock_guard<std::mutex> hold(g_necp_lock);
+      necp_add_client(fd, id);
       return Sys::ok();
-    case 2: case 18: return Sys::ok();
-    case 4: case 16: case 26: {
+    }
+    case 2: {  // REMOVE
+      std::lock_guard<std::mutex> hold(g_necp_lock);
+      std::erase_if(g_necp_clients, [&](const NecpClient& c) { return c.fd == fd && !memcmp(c.id, id, 16); });
+      necp_settle(fd);
+      return Sys::ok();
+    }
+    case 18: return Sys::ok();  // REMOVE_FLOW
+    case 4: case 16: case 26: {  // COPY_RESULT, COPY_UPDATED_RESULT(_FINAL)
+      const bool updated_only = a[1] != 4;
       static constexpr uint8_t empty[16]{};
-      if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
-      // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
+      {
+        std::lock_guard<std::mutex> hold(g_necp_lock);
+        NecpClient* c = nullptr;
+        if (!memcmp(id, empty, 16)) {
+          // No client named: the first one on this descriptor with a result it has not
+          // copied, whose id is written back; none, nothing.
+          for (NecpClient& k : g_necp_clients)
+            if (k.fd == fd && k.unread) { c = &k; break; }
+          if (!c) {
+            necp_settle(fd);
+            return Sys::ok(0);
+          }
+          memcpy(id, c->id, 16);
+        } else {
+          c = necp_find(fd, id);
+          // A client this process does not know (added before a fork, or on another
+          // descriptor) gets its result, as before clients were kept.
+          if (c && updated_only && !c->unread) return Sys::ok(0);
+        }
+        if (c) {
+          c->unread = c->changed = false;
+          necp_settle(fd);
+        }
+      }
+      // NECP results use packed TLVs with a one-byte type and a native 32-bit length:
+      // flags (HAS_IPV4 | SATISFIED when there is a path), the policy result (pass), the
+      // interface and its MTU.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
-      bool up = ipv4_route();
-      Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
+      const NetPath path = current_path();
+      Field result[] = {{7, 4, path.up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, path.index}, {10, 4, 1500}};
       if (size < sizeof result) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
       return Sys::ok(sizeof result);
@@ -637,6 +836,8 @@ Sys necp_action(const uint64_t* a) {
     default: return Sys::fail(d::ENOTSUP_);
   }
 }
+
+
 // Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
 // (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
 void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
@@ -793,7 +994,23 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 }
 }  // namespace
 
-void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
+void net_fd_closed(int fd) {
+  set_inert_ctl(fd, false);
+  std::lock_guard<std::mutex> hold(g_necp_lock);
+  std::erase_if(g_necp_clients, [&](const NecpClient& c) { return c.fd == fd; });
+}
+
+// Fork: the child is a copy with only the calling thread, and the clients are the parent's
+// (a client belongs to the process that added it, even where a descriptor is inherited).
+void necp_before_fork() { g_necp_lock.lock(); }
+
+void necp_after_fork(bool child) {
+  if (child) {
+    g_necp_clients.clear();
+    g_necp_watching = false;
+  }
+  g_necp_lock.unlock();
+}
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network,

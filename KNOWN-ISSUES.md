@@ -38,8 +38,10 @@ in [its notes](https://github.com/tiann/iDroid/releases/tag/v0.5).
 Still open in v0.5 and on `main`:
 
 - **iOS shows Wi-Fi off and no cellular service.** iOS reaches the Internet through Android's
-  connection whatever these show (#96): try a page in Safari. iOS has no cellular modem; showing
-  Android's Wi-Fi in iOS is #235.
+  connection whatever these show (#96): try a page in Safari. Apps in iOS do see Android's
+  connection: none in airplane mode, Wi-Fi, or cellular (as an expensive network), and when it
+  changes. iOS has no cellular modem; showing Android's Wi-Fi in iOS's status bar and Settings is
+  #235.
 - **No network in some apps, or in all of iOS**: #210.
 - **Photos draws a photo black at full size** (its thumbnail draws): #193.
 - **Android's navigation gestures get in the way of iOS's** swipe up from the bottom and its

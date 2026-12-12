@@ -23,6 +23,9 @@ import java.nio.ByteOrder;
  * (kernel/battery.h). The link is up with the panel's; this reconnects for as long as the
  * app process lives, since iOS goes on running in the background and the battery goes on
  * changing there.
+ *
+ * <p>The same connection carries the phone's network connection (NetworkLink): each kind of
+ * record is sent when it changes, and the latest of every kind over every new connection.
  */
 final class BatteryLink {
     private static final int MAGIC = 0x54424449;  // 'IDBT'
@@ -30,8 +33,10 @@ final class BatteryLink {
 
     private final Context app;
     private final Object lock = new Object();
-    private byte[] last;    // the latest report
-    private boolean fresh;  // `last` is not yet sent over the connection there is
+    // The latest record of each kind (by its magic), and the kinds not yet sent over the
+    // connection there is; both under `lock`.
+    private final java.util.LinkedHashMap<Integer, byte[]> latest = new java.util.LinkedHashMap<>();
+    private final java.util.LinkedHashSet<Integer> pending = new java.util.LinkedHashSet<>();
     private LocalSocket socket;  // the connection, under `lock`
     private boolean started;
 
@@ -126,9 +131,19 @@ final class BatteryLink {
         b.putInt(current);
         b.putInt(charge);
         b.putInt(cycles);
+        send(MAGIC, b.array());
+    }
+
+    /** Another kind of record for the link (kernel/hostlink.h): 40 bytes, its magic first. */
+    static synchronized void record(Context c, int magic, byte[] record) {
+        if (instance == null) instance = new BatteryLink(c.getApplicationContext());
+        instance.send(magic, record);
+    }
+
+    private void send(int magic, byte[] record) {
         synchronized (lock) {
-            last = b.array();
-            fresh = true;
+            latest.put(magic, record);
+            pending.add(magic);
             lock.notifyAll();
         }
     }
@@ -140,24 +155,26 @@ final class BatteryLink {
      */
     private void run() {
         while (true) {
-            byte[] report;
+            java.util.List<byte[]> records = new java.util.ArrayList<>();
             LocalSocket s;
             synchronized (lock) {
-                while (!fresh) {
+                while (pending.isEmpty()) {
                     try {
                         lock.wait();
                     } catch (InterruptedException e) {
                         return;
                     }
                 }
-                report = last;
-                fresh = false;
+                // The battery first: the kernel waits for its first reading.
+                if (pending.remove(MAGIC)) records.add(latest.get(MAGIC));
+                for (Integer kind : pending) records.add(latest.get(kind));
+                pending.clear();
                 s = socket;
             }
             try {
                 if (s == null) s = connect();
                 OutputStream out = s.getOutputStream();
-                out.write(report);
+                for (byte[] record : records) out.write(record);
                 out.flush();
             } catch (IOException e) {
                 lost(s);
@@ -196,12 +213,12 @@ final class BatteryLink {
         return s;
     }
 
-    /** The connection `s` (or none yet) is gone: the latest report goes over the next. */
+    /** The connection `s` (or none yet) is gone: the latest records go over the next. */
     private void lost(LocalSocket s) {
         synchronized (lock) {
             if (socket != s) return;  // an older one's
             socket = null;
-            fresh = true;
+            pending.addAll(latest.keySet());
             lock.notifyAll();
         }
         if (s != null) {

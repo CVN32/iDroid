@@ -178,8 +178,15 @@ the app's network access:
 - Outbound access is enabled by default for every guest app and background service,
   including daemons started before an app is opened.
 - The optional `idroid-dns` daemon answers `Network.framework` address lookups through
-  Android's resolver (IPv4 only). `Network.framework` sees a single interface; network
-  changes are not signalled yet.
+  Android's resolver (IPv4 only).
+- `Network.framework`'s path follows Android's default network (`NetworkLink.java` over the
+  battery link, `kernel/netstate.h`): none is no path, Wi-Fi is `en0`, Ethernet `en0` as a
+  wired interface, cellular an expensive path over `pdp_ip0`, and a metered network is
+  expensive. A change makes every NECP descriptor with clients readable until their changed
+  results are copied (or for 3 seconds), so paths are re-evaluated. `--no-network-link`
+  goes back to one Wi-Fi `en0`, up wherever the host has an IPv4 route. The status bar and
+  Settings still show Wi-Fi off: they ask `wifid`, which needs a Wi-Fi chip that is not
+  emulated.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.

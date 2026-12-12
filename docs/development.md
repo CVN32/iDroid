@@ -101,6 +101,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
 | `--refresh HZ` | Panel refresh rate (default `60`): caps Core Animation's display beat and requests that refresh rate from Android |
 | `--no-qos-nice` | Keep every workqueue thread at the process's nice value instead of following the QoS of its work (user interactive -4 … background +10; classes above default only where `RLIMIT_NICE` allows), for comparing frame times |
+| `--no-network-link` | Ignore the app's reports of Android's network: `Network.framework` sees one Wi-Fi interface, up wherever the host has an IPv4 route (the behaviour before the network link), to tell a network-state problem from another |
 
 ## Panel link & audio link (`tools/panel.py`)
 
