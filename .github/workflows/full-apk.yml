@@ -158,10 +158,18 @@ jobs:
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
-      - name: GPU library, Metal bundle, host
-        env:
-          BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
-        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
+      # The Metal bundle first: it is quick, and when a file fails, its compiler errors go to
+      # the log here rather than staying in build/gpu/bundle/obj on the runner.
+      - name: GPU Metal bundle (iOS)
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle && exit 0
+          for f in $(grep '^FAIL' build/gpu/bundle/obj/status.txt | cut -d' ' -f2); do
+            echo "::group::$f"; grep -B2 -A6 ' error: ' "build/gpu/bundle/obj/$f.log" | head -150; echo "::endgroup::"
+          done
+          exit 1
+      - name: GPU library and host
+        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib host
       - name: Turnip and libadrenotools (gpu-host --driver)
         if: steps.driver.outputs.cache-hit != 'true'
         run: |
