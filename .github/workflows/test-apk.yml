@@ -14,7 +14,7 @@ name: Test APK (Linux)
 on:
   workflow_dispatch:
   push:
-    branches: [roadmap-patches]
+    branches: [roadmap-patches, 'feature/**']
 
 permissions:
   contents: read

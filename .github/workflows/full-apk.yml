@@ -11,7 +11,7 @@ name: Full test APK (macOS)
 on:
   workflow_dispatch:
   push:
-    branches: [roadmap-patches]
+    branches: [roadmap-patches, 'feature/**']
 
 concurrency:
   group: full-apk-${{ github.ref }}
