@@ -20,6 +20,8 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/locktest.cpp kernel/shm.cpp -o build/host/locktest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/arenatest.cpp kernel/shm.cpp -o build/host/arenatest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/pathtest.cpp kernel/path.cpp kernel/darwin.cpp -o build/host/pathtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
@@ -53,14 +55,16 @@ if [ "$TARGET" = local ]; then
   . scripts/device.sh
   chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest
   [ -f build/host/ipctest ] && chmod 755 build/host/ipctest && build/host/ipctest
+  [ -f build/host/arenatest ] && chmod 755 build/host/arenatest && build/host/arenatest
   build/host/pathtest
   build/host/fdtest
   build/host/stattest
   build/host/xattrtest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/ipctest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/stattest build/host/xattrtest build/host/ipctest build/host/arenatest /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/ipctest
+adb shell /data/local/tmp/idroid/arenatest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
 adb shell /data/local/tmp/idroid/stattest

@@ -70,7 +70,8 @@ void note_max(std::atomic<uint64_t>& max, uint64_t v);
 
 // The arena's use, for diagnosis: its bump pointer, the bytes handed out and not yet freed
 // (and their highest point), and how many blocks wait on each free list. Walks the free
-// lists under the arena's lock: not for a hot path.
+// lists under their locks: not for a hot path. arena_lock_stats counts all of the arena's
+// locks together (one per size class, one for large blocks).
 struct ArenaStats {
   uint64_t bump, live, peak, allocs, frees;
   uint32_t free_class[16];
