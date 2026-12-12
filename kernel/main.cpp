@@ -2,7 +2,7 @@
 
 // ikernel: runs one iOS program from the firmware root with this process as its kernel.
 //
-//   ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
+//   ikernel --root DIR [--log trap,missing,load,vm,path,frames,locks] [-e KEY=VALUE]... /guest/path [args...]
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
@@ -41,7 +41,7 @@ namespace {
 
 void usage() {
   fprintf(stderr,
-          "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
+          "usage: ikernel --root DIR [--log trap,missing,load,vm,path,frames,locks] [-e KEY=VALUE]... "
           "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] "
           "/guest/program [args...]\n");
@@ -53,7 +53,7 @@ uint32_t parse_log(const char* s) {
   struct { const char* n; Log l; } kNames[] = {
       {"trap", Log::kTrap}, {"missing", Log::kMissing}, {"load", Log::kLoad},
       {"vm", Log::kVm}, {"path", Log::kPath}, {"enter", Log::kEnter}, {"caller", Log::kCaller},
-      {"frames", Log::kFrames}};
+      {"frames", Log::kFrames}, {"locks", Log::kLocks}};
   char buf[256];
   snprintf(buf, sizeof buf, "%s", s);
   for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ","))
@@ -167,6 +167,7 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  shm::set_stats(log_on(Log::kLocks));
   battery::init();  // before the first fork: every guest process reads the same report
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())

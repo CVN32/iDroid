@@ -175,6 +175,8 @@ struct Task {
 
 struct Ipc {
   shm::Lock lock;
+  shm::LockStats lock_stats;            // --log locks
+  std::atomic<uint64_t> stats_since;    // tick of the last report (one process reports a period)
   uint32_t port_hi;             // one past highest port id ever allocated (1..kMaxPorts)
   uint32_t port_free_head;      // FIFO ring head of recycled port ids
   uint32_t port_free_tail;      // FIFO ring tail of recycled port ids
@@ -239,26 +241,65 @@ struct GoneSurfaces {
 };
 thread_local GoneSurfaces* g_gone_surfaces = nullptr;
 
+void report_locks();
+
 struct IpcHold {
   WakeBatch batch;
   GoneSurfaces surfaces;
+  uint64_t taken_at;
   IpcHold() {
-    g->lock.lock();
+    taken_at = shm::lock_counted(g->lock, g->lock_stats);
     g_wakes = &batch;
     g_gone_surfaces = &surfaces;
   }
   ~IpcHold() {
     g_wakes = nullptr;
     g_gone_surfaces = nullptr;
-    g->lock.unlock();
+    shm::unlock_counted(g->lock, g->lock_stats, taken_at);
     batch.flush();
     surfaces.flush();
+    if (taken_at) report_locks();
   }
   IpcHold(const IpcHold&) = delete;
   IpcHold& operator=(const IpcHold&) = delete;
 };
 
 Entry* names(int t) { return g_names_all + static_cast<size_t>(t) * kMaxNames; }
+// --log locks: once a second (whichever process crosses the second), how often the IPC lock
+// and the arena's lock were taken, how many of those found it taken, how long they waited
+// and held it; and the arena's use.
+void report_locks() {
+  static const uint64_t kRate = shm::tick_rate();
+  const uint64_t now = shm::ticks();
+  uint64_t since = g->stats_since.load(std::memory_order_relaxed);
+  if (since == 0) {
+    g->stats_since.compare_exchange_strong(since, now, std::memory_order_relaxed);
+    return;
+  }
+  if (now - since < kRate) return;
+  if (!g->stats_since.compare_exchange_strong(since, now, std::memory_order_relaxed)) return;
+  auto us = [](uint64_t t) { return static_cast<double>(t) * 1e6 / static_cast<double>(kRate); };
+  auto line = [&](const char* name, const shm::LockStats::Snapshot& s) {
+    logf("locks: %s taken %llu, %llu found it held (%.1f%%), waited %.0f us (longest %.0f), "
+         "held %.0f us (longest %.0f) in %.0f ms",
+         name, (unsigned long long)s.taken, (unsigned long long)s.contended,
+         s.taken ? 100.0 * static_cast<double>(s.contended) / static_cast<double>(s.taken) : 0.0,
+         us(s.wait), us(s.wait_max), us(s.hold), us(s.hold_max), us(now - since) / 1000);
+  };
+  line("ipc", g->lock_stats.take());
+  line("arena", shm::arena_lock_stats().take());
+  shm::ArenaStats a;
+  shm::arena_stats(&a);
+  char lists[512];
+  int n = 0;
+  for (int c = 0; c < 16 && n < static_cast<int>(sizeof lists) - 32; ++c)
+    if (a.free_class[c]) n += snprintf(lists + n, sizeof lists - static_cast<size_t>(n), " %u:%u", 32u << c, a.free_class[c]);
+  lists[n] = 0;
+  logf("locks: arena bump %.1f MiB, live %.1f MiB (peak %.1f), %llu allocs %llu frees; free blocks%s%s large %u (%.1f MiB)",
+       a.bump / 1048576.0, a.live / 1048576.0, a.peak / 1048576.0, (unsigned long long)a.allocs,
+       (unsigned long long)a.frees, n ? "" : " none", lists, a.free_large, a.free_large_bytes / 1048576.0);
+}
+
 uint32_t* rev(int t) { return g_rev_all + static_cast<size_t>(t) * kMaxPorts; }
 
 void note_rev_task(Port& p, int t) {

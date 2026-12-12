@@ -36,6 +36,7 @@ using namespace idroid;
 
 struct Shared {
   shm::Lock lock;
+  shm::LockStats stats;
   uint64_t counter;
   std::atomic<uint32_t> held;
 };
@@ -100,6 +101,35 @@ int main() {
   // 3. And the lock works afterwards.
   s->lock.lock();
   s->lock.unlock();
+
+  // 4. --log locks: the counted lock and unlock count every taking, the ones that found the
+  // lock held, and the times (set before the forks, as ikernel does).
+  shm::set_stats(true);
+  s->counter = 0;
+  constexpr int kCounted = 50000;
+  for (int p = 0; p < 4; ++p)
+    if (fork() == 0) {
+      for (int i = 0; i < kCounted; ++i) {
+        uint64_t at = shm::lock_counted(s->lock, s->stats);
+        s->counter++;
+        shm::unlock_counted(s->lock, s->stats, at);
+      }
+      _exit(0);
+    }
+  while (wait(nullptr) > 0) {}
+  shm::LockStats::Snapshot st = s->stats.take();
+  printf("counted: %llu taken (counter %llu), %llu found it held, held %llu ticks, longest %llu\n",
+         (unsigned long long)st.taken, (unsigned long long)s->counter, (unsigned long long)st.contended,
+         (unsigned long long)st.hold, (unsigned long long)st.hold_max);
+  failures += st.taken != 4ull * kCounted || s->counter != 4ull * kCounted || st.hold_max > st.hold ||
+              st.wait_max > st.wait || st.contended > st.taken;
+  shm::LockStats::Snapshot again = s->stats.take();
+  failures += again.taken != 0;  // taken out: the next period starts from nothing
+  shm::ArenaStats a;
+  shm::arena_stats(&a);
+  printf("arena: bump %llu, live %llu, %llu allocs\n", (unsigned long long)a.bump, (unsigned long long)a.live,
+         (unsigned long long)a.allocs);
+  failures += a.allocs != 1 || a.live == 0;  // the one Shared block
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }

@@ -31,6 +31,8 @@ T* make(size_t count = 1) { return static_cast<T*>(alloc(sizeof(T) * count)); }
 class Lock {
  public:
   void lock();
+  // Takes the lock only if it is free right now.
+  bool try_lock();
   void unlock();
 
   std::atomic<uint32_t> s_{0};
@@ -43,6 +45,40 @@ struct Hold {
   Hold& operator=(const Hold&) = delete;
   Lock& l_;
 };
+
+// How long a lock is waited for and held (--log locks). Kept in the arena beside the lock it
+// counts, so every process adds to the same numbers; times in counter ticks (tick_rate() a
+// second). Nothing is counted unless set_stats(true) was called before the guest started.
+struct LockStats {
+  std::atomic<uint64_t> taken{0};      // acquisitions
+  std::atomic<uint64_t> contended{0};  // of them, ones that found the lock taken
+  std::atomic<uint64_t> wait{0}, wait_max{0};
+  std::atomic<uint64_t> hold{0}, hold_max{0};
+  // Moves the counts out (and zeroes them): one reader a period.
+  struct Snapshot { uint64_t taken, contended, wait, wait_max, hold, hold_max; };
+  Snapshot take();
+};
+void set_stats(bool on);
+bool stats_on();
+uint64_t ticks();
+uint64_t tick_rate();
+// lock()/unlock() that count into `st` when stats are on. lock_counted returns the tick at
+// which the lock was taken, for unlock_counted's hold time.
+uint64_t lock_counted(Lock& l, LockStats& st);
+void unlock_counted(Lock& l, LockStats& st, uint64_t taken_at);
+void note_max(std::atomic<uint64_t>& max, uint64_t v);
+
+// The arena's use, for diagnosis: its bump pointer, the bytes handed out and not yet freed
+// (and their highest point), and how many blocks wait on each free list. Walks the free
+// lists under the arena's lock: not for a hot path.
+struct ArenaStats {
+  uint64_t bump, live, peak, allocs, frees;
+  uint32_t free_class[16];
+  uint32_t free_large;
+  uint64_t free_large_bytes;
+};
+void arena_stats(ArenaStats* out);
+LockStats& arena_lock_stats();
 
 // Shared futex helpers.
 void wake_all(std::atomic<uint32_t>* word);

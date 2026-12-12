@@ -37,6 +37,21 @@ struct Header {
   uint64_t bump;  // offset of the first unused byte
   Block* free_class[kClasses];
   Block* free_large;
+  // Diagnosis (arena_stats): kept under `lock`, whatever set_stats says (a few adds).
+  uint64_t live, peak, allocs, frees;
+  LockStats lock_stats;
+};
+
+bool g_stats = false;  // set before the first fork: every process has the same
+
+// The arena's lock, counted when stats are on.
+struct ArenaHold {
+  explicit ArenaHold(Header* h) : h_(h) { at_ = lock_counted(h_->lock, h_->lock_stats); }
+  ~ArenaHold() { unlock_counted(h_->lock, h_->lock_stats, at_); }
+  ArenaHold(const ArenaHold&) = delete;
+  ArenaHold& operator=(const ArenaHold&) = delete;
+  Header* h_;
+  uint64_t at_;
 };
 
 Header* g_hdr;
@@ -58,16 +73,6 @@ constexpr uint32_t kWaiters = FUTEX_WAITERS, kTid = FUTEX_TID_MASK;
 constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
 
-inline uint64_t ticks() {
-  uint64_t t;
-  asm volatile("mrs %0, cntvct_el0" : "=r"(t));
-  return t;
-}
-inline uint64_t tick_rate() {
-  uint64_t f;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
-  return f;
-}
 
 // Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";
 // a zombie (a main thread that ended, a process nobody has reaped yet) holds nothing.
@@ -85,6 +90,71 @@ bool thread_alive(uint32_t tid) {
 }
 
 }  // namespace
+
+uint64_t ticks() {
+  uint64_t t;
+  asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+  return t;
+}
+uint64_t tick_rate() {
+  uint64_t f;
+  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f;
+}
+
+bool Lock::try_lock() {
+  uint32_t v = s_.load(std::memory_order_relaxed);
+  if (v & kTid) return false;
+  return s_.compare_exchange_strong(v, static_cast<uint32_t>(gettid()) | (v & kWaiters), std::memory_order_acquire);
+}
+
+void set_stats(bool on) { g_stats = on; }
+bool stats_on() { return g_stats; }
+
+void note_max(std::atomic<uint64_t>& max, uint64_t v) {
+  uint64_t m = max.load(std::memory_order_relaxed);
+  while (v > m && !max.compare_exchange_weak(m, v, std::memory_order_relaxed)) {}
+}
+
+uint64_t lock_counted(Lock& l, LockStats& st) {
+  if (!g_stats) {
+    l.lock();
+    return 0;
+  }
+  if (l.try_lock()) {
+    const uint64_t t = ticks();
+    st.taken.fetch_add(1, std::memory_order_relaxed);
+    return t;
+  }
+  const uint64_t t0 = ticks();
+  l.lock();
+  const uint64_t t1 = ticks();
+  st.taken.fetch_add(1, std::memory_order_relaxed);
+  st.contended.fetch_add(1, std::memory_order_relaxed);
+  st.wait.fetch_add(t1 - t0, std::memory_order_relaxed);
+  note_max(st.wait_max, t1 - t0);
+  return t1;
+}
+
+void unlock_counted(Lock& l, LockStats& st, uint64_t taken_at) {
+  if (g_stats && taken_at) {
+    const uint64_t d = ticks() - taken_at;
+    st.hold.fetch_add(d, std::memory_order_relaxed);
+    note_max(st.hold_max, d);
+  }
+  l.unlock();
+}
+
+LockStats::Snapshot LockStats::take() {
+  Snapshot s;
+  s.taken = taken.exchange(0, std::memory_order_relaxed);
+  s.contended = contended.exchange(0, std::memory_order_relaxed);
+  s.wait = wait.exchange(0, std::memory_order_relaxed);
+  s.wait_max = wait_max.exchange(0, std::memory_order_relaxed);
+  s.hold = hold.exchange(0, std::memory_order_relaxed);
+  s.hold_max = hold_max.exchange(0, std::memory_order_relaxed);
+  return s;
+}
 
 void Lock::lock() {
   uint32_t tid = static_cast<uint32_t>(gettid());
@@ -175,7 +245,7 @@ void* alloc(size_t n) {
   Block* b;
   bool fresh = false;  // fresh arena memory is already zero (memfd pages)
   {
-    Hold h(g_hdr->lock);
+    ArenaHold h(g_hdr);
     if (c >= 0) {
       uint64_t size = 32ull << c;
       if ((b = g_hdr->free_class[c])) {
@@ -201,6 +271,9 @@ void* alloc(size_t n) {
       }
       b->size = size;
     }
+    g_hdr->live += b->size;
+    if (g_hdr->live > g_hdr->peak) g_hdr->peak = g_hdr->live;
+    ++g_hdr->allocs;
   }
   // The block is the caller's alone by now: cleared without the arena's lock, which every
   // message of every process takes.
@@ -228,13 +301,33 @@ void free(void* p) {
   // Give a large block's pages back to the memfd (before the lock: it is still the
   // caller's alone); the block stays reusable.
   if (!small) madvise(reinterpret_cast<uint8_t*>(b) + 4096, b->size > 4096 ? b->size - 4096 : 0, MADV_REMOVE);
-  Hold h(g_hdr->lock);
+  ArenaHold h(g_hdr);
+  g_hdr->live -= b->size;
+  ++g_hdr->frees;
   if (small) {
     b->next = g_hdr->free_class[c];
     g_hdr->free_class[c] = b;
   } else {
     b->next = g_hdr->free_large;
     g_hdr->free_large = b;
+  }
+}
+
+LockStats& arena_lock_stats() { return g_hdr->lock_stats; }
+
+void arena_stats(ArenaStats* out) {
+  *out = ArenaStats{};
+  ArenaHold h(g_hdr);
+  out->bump = g_hdr->bump;
+  out->live = g_hdr->live;
+  out->peak = g_hdr->peak;
+  out->allocs = g_hdr->allocs;
+  out->frees = g_hdr->frees;
+  for (int c = 0; c < kClasses; ++c)
+    for (Block* b = g_hdr->free_class[c]; b; b = b->next) ++out->free_class[c];
+  for (Block* b = g_hdr->free_large; b; b = b->next) {
+    ++out->free_large;
+    out->free_large_bytes += b->size;
   }
 }
 
