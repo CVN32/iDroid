@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The whole app for this fork's roadmap branch, as apk.yml builds it (ikernel, fwprep, the GPU
+# path with Turnip, the speaker's driver, the camera provider, the IPA installer and the DNS
+# bridge), on a GitHub-hosted Mac: apk.yml's runner (xcode-27) is the project's own. The Xcode
+# is the newest one the image has whose iOS SDK is 27 or later (the guest parts target 27.0).
+# Signed with the same cached test key as test-apk.yml, so it installs over that build.
+name: Full test APK (macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [roadmap-patches]
+
+concurrency:
+  group: full-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 150
+    env:
+      RVG_COMMITTED_METALLIBS: 1
+    steps:
+      - name: Xcode
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          best=
+          for x in $(ls -d /Applications/Xcode*.app | sort -V); do
+            v=$(DEVELOPER_DIR=$x/Contents/Developer xcrun --sdk iphoneos --show-sdk-version 2>/dev/null) || continue
+            echo "$x: iOS SDK $v"
+            [ "${v%%.*}" -ge 27 ] && best=$x
+          done
+          [ -n "$best" ] || { echo "::error::no Xcode with an iOS 27 SDK on this runner"; exit 1; }
+          echo "DEVELOPER_DIR=$best/Contents/Developer" >> "$GITHUB_ENV"
+          echo "using $best"
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
+
+      - name: Toolchains
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -d "$ANDROID_HOME/ndk/29.0.14206865" ] || "$SDKM" --install "ndk;29.0.14206865" >/dev/null
+          [ -f "$ANDROID_HOME/platforms/android-36/android.jar" ] || "$SDKM" --install "platforms;android-36" >/dev/null
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          test -d "$ANDROID_HOME/ndk/29.0.14206865"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          xcrun --sdk iphoneos --show-sdk-version
+          command -v ninja >/dev/null || brew install ninja
+          command -v cmake >/dev/null || brew install cmake
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      # reims-vgpu's build (Rust) is most of the time: its dependencies, its target directory and
+      # the two working copies themselves are kept between runs, per pinned sources (gpu/sources.lock)
+      # and patches. scripts/gpu-sources.sh is in no key: a change to it changes no source, and it
+      # brings a kept working copy to what it would make anew.
+      # The working copies are kept because cargo goes by the sources' times: a new clone is
+      # newer than a kept target directory, and every crate of the two is built again.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: gpu2-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
+          restore-keys: gpu2-
+
+      # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
+      # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
+      # its notices changed.
+      - uses: actions/cache@v6
+        id: driver
+        with:
+          path: build/gpu/driver
+          key: driver-${{ hashFiles('gpu/sources.lock', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
+
+      # The Metal bundle is built from the same sources and this tree's gpu/bundle alone, with
+      # the Xcode this file names: kept whole, and not built where nothing of that changed.
+      - uses: actions/cache@v6
+        id: bundle
+        with:
+          path: |
+            build/gpu/bundle/reims-graphics.bundle
+            build/gpu/bundle-watch/reims-graphics.bundle
+          key: bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
+
+      - name: GPU sources
+        run: |
+          # Working copies kept from another pin or other patches (restore-keys) get the patches
+          # applied anew in place, which leaves the files no patch changed their times. One that
+          # cannot be (kept from before the patches were a series, or a patch that does not
+          # apply) is cloned anew, beside the target directory, which keeps the dependencies' builds.
+          # A kept working copy that matches keeps its index's time: git's reads write it anew, and
+          # reims-vgpu's library is built again (its link, minutes) where the index is newer than
+          # its last build. The same HEAD is the same sources: gpu-sources.sh's commits are the
+          # same from any run.
+          IDX=work/src/reims-vgpu/.git/index
+          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
+          if [ -f $IDX ]; then touch -r $IDX "$RUNNER_TEMP/index-time"; fi
+          if scripts/gpu-sources.sh; then
+            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
+              touch -r "$RUNNER_TEMP/index-time" $IDX
+            fi
+          else
+            for d in work/src/reims-vgpu work/src/metal2vulkan; do
+              git -C $d status --short | head -20
+              git -C $d log --oneline -30 | cat || true
+            done
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+            scripts/gpu-sources.sh
+          fi
+          cd work/src/reims-vgpu
+          rustup toolchain install   # the one its rust-toolchain.toml names
+          rustup target add aarch64-linux-android
+
+      - name: ikernel
+        run: scripts/build.sh
+      - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)
+        run: |
+          scripts/build-camera.sh
+          scripts/build-audio.sh
+          scripts/build-installer.sh
+          scripts/build-dns.sh
+      - name: GPU library, Metal bundle, host
+        env:
+          BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
+        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
+      - name: Turnip and libadrenotools (gpu-host --driver)
+        if: steps.driver.outputs.cache-hit != 'true'
+        run: |
+          brew install meson bison flex glslang
+          python3 -m pip install --user --break-system-packages mako packaging pyyaml
+          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
+
+      - uses: actions/cache@v6
+        with:
+          path: build/debug.keystore
+          key: test-apk-keystore-v1
+
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          mkdir -p build
+          if [ -n "$KEYSTORE" ]; then echo "$KEYSTORE" | base64 --decode > build/debug.keystore; fi
+          [ -f build/debug.keystore ] || echo "::warning::no cached test key: this build will not install over the Linux test build"
+
+      - name: APK
+        run: |
+          scripts/build-apk.sh | tee build/apk.log
+          # Every part is in it: build-apk.sh only warns about a missing one.
+          if grep '^build-apk.sh: no' build/apk.log | grep -v 'no git tag'; then exit 1; fi
+          NAME=iDroid-full-$(git rev-parse --short HEAD)
+          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
+          cp build/apk.log "out/$NAME.build.log"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          if-no-files-found: error
