@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# A test build of the app for this fork's roadmap branch, on a GitHub Linux runner: ikernel,
+# the display link's two native pieces and fwprep (the first-run firmware preparation). The
+# parts that take Xcode (the Metal bundle and so the GPU path, the speaker's driver, the
+# camera provider, the IPA installer and DNS daemons) are not in it: the app draws on the
+# CPU. The full build is apk.yml, on the project's own Mac runner.
+#
+# Signing: the secret ANDROID_KEYSTORE where it is set; otherwise one key made on the first
+# run and kept in the cache, so later test builds install over earlier ones (a key not the
+# project's: the first install takes the project's app off the device first).
+name: Test APK (Linux)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [roadmap-patches]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the app's version comes from the history (scripts/build-apk.sh)
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Android SDK pieces
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -d "$ANDROID_HOME/ndk/29.0.14206865" ] || "$SDKM" --install "ndk;29.0.14206865" >/dev/null
+          [ -f "$ANDROID_HOME/platforms/android-36/android.jar" ] || "$SDKM" --install "platforms;android-36" >/dev/null
+          test -d "$ANDROID_HOME/ndk/29.0.14206865"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          ls "$ANDROID_HOME/build-tools" | sort -V | tail -1
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          command -v ninja >/dev/null || sudo apt-get install -y ninja-build >/dev/null
+
+      - name: ikernel
+        run: scripts/build.sh
+
+      - uses: actions/cache@v6
+        id: key
+        with:
+          path: build/debug.keystore
+          key: test-apk-keystore-v1
+
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          mkdir -p build
+          if [ -n "$KEYSTORE" ]; then echo "$KEYSTORE" | base64 --decode > build/debug.keystore; fi
+          [ -f build/debug.keystore ] || echo "::notice::first run: a new test signing key"
+
+      - name: APK
+        run: |
+          scripts/build-apk.sh | tee build/apk.log
+          NAME=iDroid-test-$(git rev-parse --short HEAD)
+          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
+          cp build/apk.log "out/$NAME.build.log"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          if-no-files-found: error
