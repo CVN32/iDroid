@@ -35,4 +35,21 @@ typedef NS_ENUM(NSUInteger, MTLDeviceLocation) {
 	MTLDeviceLocationUnspecified = NSUIntegerMax,
 };
 
+// Names the iOS 27 SDK brings, for an older iOS SDK (a CI runner's newest Xcode can be one
+// release behind): the same declarations reims-vgpu's src/RgfxSdkCompat.h makes for macOS SDKs
+// before 27. The phone's Metal is iOS 27's, so the members are there when they are called.
+#if __IPHONE_OS_VERSION_MAX_ALLOWED < 270000
+typedef NSInteger MTLTensorPlaneType;
+typedef NSInteger MTLForwardProgressUsage;
+@class MTLTensorBufferAttachments;
+
+@interface MTLComputePipelineDescriptor (RgfxIOSSdkCompat)
+@property(nonatomic) MTLForwardProgressUsage forwardProgressUsage;
+@end
+
+@interface MTLTextureViewDescriptor (RgfxIOSSdkCompat)
+@property(nonatomic) float minLOD;
+@end
+#endif
+
 #endif
