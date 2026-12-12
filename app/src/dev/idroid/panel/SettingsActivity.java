@@ -152,6 +152,14 @@ public final class SettingsActivity extends Activity {
                     getString(on ? R.string.settings_watch_charger_on : R.string.settings_watch_charger_off),
                     v -> { BatteryLink.setWatchOnCharger(this, !on); go(Page.MAIN); });
         }
+        if (Device.current(this) == Device.PHONE) {
+            // The round button over the panel with the phone's buttons and the tools (ControlDock).
+            boolean dock = ControlDock.shown(this);
+            g = group(null);
+            row(g, getString(R.string.settings_dock),
+                    getString(dock ? R.string.settings_dock_on : R.string.settings_dock_off),
+                    v -> { ControlDock.setShown(this, !dock); go(Page.MAIN); });
+        }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());

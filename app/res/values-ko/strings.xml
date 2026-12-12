@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 조작 툴바(ControlDock). 나머지 문구는 기본(영어)을 씁니다. -->
+    <string name="dock_open">iOS 버튼과 도구</string>
+    <string name="dock_ipa">IPA 설치</string>
+    <string name="dock_side">측면 버튼</string>
+    <string name="dock_volume_up">볼륨 +</string>
+    <string name="dock_volume_down">볼륨 −</string>
+    <string name="dock_ringer_ring">벨소리</string>
+    <string name="dock_ringer_silent">무음</string>
+    <string name="dock_screenshot">스크린샷</string>
+    <string name="dock_home">홈</string>
+    <string name="dock_switcher">앱 전환</string>
+    <string name="dock_edit_hint">도구를 원 밖으로 끌어내면 화면에 계속 놓입니다. 꺼낸 도구를 동그란 버튼 위에 놓으면 다시 들어갑니다. 다 되면 동그란 버튼을 누르세요.</string>
+    <string name="dock_ipa_started">IPA %1$d개를 iOS에 설치합니다</string>
+    <string name="dock_no_picker">파일을 고를 앱이 없습니다</string>
+    <string name="settings_dock">조작 툴바</string>
+    <string name="settings_dock_on">켬: 화면의 동그란 버튼으로 iPhone 버튼과 도구를 엽니다</string>
+    <string name="settings_dock_off">끔</string>
+</resources>

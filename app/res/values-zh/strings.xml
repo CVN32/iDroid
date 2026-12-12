@@ -170,4 +170,22 @@
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">检查失败：%1$s</string>
 
+    <!-- 控制工具栏 (ControlDock) -->
+    <string name="dock_open">iOS 按键和工具</string>
+    <string name="dock_ipa">安装 IPA</string>
+    <string name="dock_side">侧边按钮</string>
+    <string name="dock_volume_up">音量 +</string>
+    <string name="dock_volume_down">音量 −</string>
+    <string name="dock_ringer_ring">响铃</string>
+    <string name="dock_ringer_silent">静音</string>
+    <string name="dock_screenshot">截屏</string>
+    <string name="dock_home">主屏幕</string>
+    <string name="dock_switcher">切换应用</string>
+    <string name="dock_edit_hint">把工具拖出圆圈即可留在屏幕上；拖回圆形按钮即可收起。完成后点一下圆形按钮。</string>
+    <string name="dock_ipa_started">正在 iOS 中安装 %1$d 个 IPA 文件</string>
+    <string name="dock_no_picker">没有可用于选择文件的应用</string>
+    <string name="settings_dock">控制工具栏</string>
+    <string name="settings_dock_on">开：屏幕上的圆形按钮可打开 iPhone 按键和工具</string>
+    <string name="settings_dock_off">关</string>
+
 </resources>
