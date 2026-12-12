@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cstddef>
@@ -125,6 +126,7 @@ struct Port {
   bool hook_posted;           // it is in that task's ring, not yet taken out by the watcher
   uint64_t deadline;
   bool armed;
+  uint32_t arm_seq;  // mk_timer_arm calls on this port: which timer-heap entry is current
   // An eventlink's end (kobj_data: its count): the other end; how a thread is associated
   // with this one (kEventlink*: ipc.h), and the association's generation, which each
   // disassociation moves on; and whether a wait is pending on it.
@@ -177,6 +179,8 @@ struct Task {
   uint32_t owned;               // ports with owner_task == this task
   uint32_t owned_head;          // head of intrusive doubly-linked list of owned ports
   bool ever_used;               // slot has been allocated at least once
+  bool timers_rescan;           // another process armed one of this task's timers: its timer
+                                // thread rebuilds its heap
 };
 
 struct Ipc {
@@ -917,15 +921,69 @@ void kill_port(uint32_t id, bool wake_self) {
   free_port(id);
 }
 
-// This process's timer ports, by id: the timer thread looks at these and not at the whole
-// port table, which it would walk with the lock held at every arming (a run loop arms
-// its timer at every turn; the table is megabytes). Under g->lock. A port that ended, or
-// that is another's by now, leaves the list when the thread next meets it. Past the
-// array's end the thread walks the table as before.
-constexpr uint32_t kTimerList = 256;
-uint32_t g_timers[kTimerList];
-uint32_t g_ntimers = 0;
-bool g_timers_all = false;
+// This process's timer ports, by id, and those armed, nearest deadline first: the timer
+// thread looks at the top of the heap, not at every port (a run loop arms its timer at
+// every turn). Under g->lock. A heap entry stands for its port while the port's
+// generation and arm_seq are the entry's; others are taken out when they reach the top.
+// A port that ended, or that is another's by now, leaves the list when it is next pruned.
+// Never destroyed: the timer thread may still run while the process exits.
+struct MkTimer {
+  uint64_t deadline;
+  uint32_t id, gen, seq;
+};
+std::vector<uint32_t>& g_timers = *new std::vector<uint32_t>();
+std::vector<MkTimer>& g_timer_heap = *new std::vector<MkTimer>();
+size_t g_timers_pruned = 0, g_timer_rebuilt = 0;
+
+bool mk_later(const MkTimer& a, const MkTimer& b) { return a.deadline > b.deadline; }
+
+bool own_timer(uint32_t id) {
+  const Port& p = g->ports[id];
+  return p.used && p.kind == Kind::kTimer && p.recv_task == g_task;
+}
+
+bool mk_current(const MkTimer& e) {
+  const Port& p = g->ports[e.id];
+  return own_timer(e.id) && p.armed && p.gen == e.gen && p.arm_seq == e.seq && p.deadline == e.deadline;
+}
+
+void mk_prune() {
+  size_t kept = 0;
+  for (uint32_t id : g_timers)
+    if (own_timer(id)) g_timers[kept++] = id;
+  g_timers.resize(kept);
+  g_timers_pruned = kept;
+}
+
+// The heap again from the list (old entries outnumber the live ones, or another process
+// armed a timer of this task).
+void mk_rebuild() {
+  mk_prune();
+  g_timer_heap.clear();
+  for (uint32_t id : g_timers) {
+    const Port& p = g->ports[id];
+    if (p.armed) g_timer_heap.push_back({p.deadline, id, p.gen, p.arm_seq});
+  }
+  std::make_heap(g_timer_heap.begin(), g_timer_heap.end(), mk_later);
+  g_timer_rebuilt = g_timer_heap.size();
+}
+
+void mk_push(uint32_t id) {
+  const Port& p = g->ports[id];
+  g_timer_heap.push_back({p.deadline, id, p.gen, p.arm_seq});
+  std::push_heap(g_timer_heap.begin(), g_timer_heap.end(), mk_later);
+  if (g_timer_heap.size() > 1024 && g_timer_heap.size() > 4 * g_timer_rebuilt) mk_rebuild();
+}
+
+// A timer's receive right is this process's now.
+void mk_adopt(uint32_t id) {
+  for (uint32_t t : g_timers)
+    if (t == id) goto listed;
+  g_timers.push_back(id);
+  if (g_timers.size() > 256 && g_timers.size() > 2 * g_timers_pruned) mk_prune();
+listed:
+  if (g->ports[id].armed) mk_push(id);
+}
 
 // Inserts a right to port `id` into task t; returns the name.
 uint32_t insert_in(int t, uint32_t id, uint8_t right) {
@@ -954,9 +1012,9 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   else if (right == R_RECEIVE) {
     e->recv = true;
     p.recv_task = t;
-    if (p.kind == Kind::kTimer && t == g_task) {
-      if (g_ntimers < kTimerList) g_timers[g_ntimers++] = id;
-      else g_timers_all = true;
+    if (p.kind == Kind::kTimer) {
+      if (t == g_task) mk_adopt(id);
+      else if (p.armed) g->tasks[t].timers_rescan = true;
     }
     ILOG(kLoad, "ipc: receive right of port %u arrives in task %d (pid %d) as %#x (queued %u)", id, t,
          g->tasks[t].pid, n, p.count);
@@ -1514,24 +1572,6 @@ void futex_private_wake(std::atomic<uint32_t>* w) { futex_call(w, FUTEX_WAKE_PRI
 
 bool g_timer_started = false;
 std::atomic<uint32_t> g_timer_seq{0};
-// Whether port `id` is still a timer of this task; fires it, or lowers `next` to its
-// deadline, if it is armed.
-bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
-  Port& p = g->ports[id];
-  if (!p.used || p.kind != Kind::kTimer || p.recv_task != g_task) return false;
-  if (!p.armed) return true;
-  if (p.deadline <= now) {
-    p.armed = false;
-    Msg* m = shm::make<Msg>();
-    m->body_len = 24;  // mk_timer_expire_msg_t: header + 3 x uint64
-    m->body = static_cast<uint8_t*>(shm::alloc(24));
-    m->dest_right = R_SEND;
-    enqueue(id, m);
-  } else if (p.deadline < *next) {
-    *next = p.deadline;
-  }
-  return true;
-}
 bool g_watch_started = false;
 ReadyHook g_hook = nullptr;
 
@@ -1542,13 +1582,25 @@ void* timer_main(void*) {
     {
       IpcHold h;
       uint64_t now = commpage::absolute_time();
-      if (g_timers_all) {
-        for (uint32_t id = 1; id < g->port_hi; ++id) timer_look(id, now, &next);
-      } else {
-        uint32_t kept = 0;
-        for (uint32_t k = 0; k < g_ntimers; ++k)
-          if (timer_look(g_timers[k], now, &next)) g_timers[kept++] = g_timers[k];
-        g_ntimers = kept;
+      if (g->tasks[g_task].timers_rescan) {
+        g->tasks[g_task].timers_rescan = false;
+        mk_rebuild();
+      }
+      while (!g_timer_heap.empty()) {
+        const MkTimer top = g_timer_heap.front();
+        if (mk_current(top) && top.deadline > now) {
+          next = top.deadline;
+          break;
+        }
+        std::pop_heap(g_timer_heap.begin(), g_timer_heap.end(), mk_later);
+        g_timer_heap.pop_back();
+        if (!mk_current(top)) continue;
+        g->ports[top.id].armed = false;
+        Msg* m = shm::make<Msg>();
+        m->body_len = 24;  // mk_timer_expire_msg_t: header + 3 x uint64
+        m->body = static_cast<uint8_t*>(shm::alloc(24));
+        m->dest_right = R_SEND;
+        enqueue(top.id, m);
       }
     }
     struct timespec ts, *tp = nullptr;
@@ -1714,8 +1766,9 @@ void become_task(int t) {
   g_gone_surfaces = nullptr;
   g_timer_started = false;
   g_watch_started = false;
-  g_ntimers = 0;
-  g_timers_all = false;
+  g_timers.clear();
+  g_timer_heap.clear();
+  g_timers_pruned = g_timer_rebuilt = 0;
 }
 
 void task_destroy(int t) {
@@ -2784,8 +2837,12 @@ int mk_timer_arm(uint32_t name, uint64_t deadline) {
     IpcHold h;
     Entry* e = entry(name);
     if (!e || g->ports[e->port].kind != Kind::kTimer) return 4;
-    g->ports[e->port].deadline = deadline;
-    g->ports[e->port].armed = true;
+    Port& p = g->ports[e->port];
+    p.deadline = deadline;
+    p.armed = true;
+    ++p.arm_seq;
+    if (p.recv_task == g_task) mk_push(e->port);
+    else if (p.recv_task >= 0) g->tasks[p.recv_task].timers_rescan = true;
   }
   kick_timer();
   return 0;

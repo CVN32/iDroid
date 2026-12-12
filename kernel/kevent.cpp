@@ -10,11 +10,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <new>
 #include <climits>
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -74,6 +76,7 @@ struct Knote {
   int64_t fired;     // timers: expirations; user: pending
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
+  uint64_t timer_gen; // timers: which entry of the timer heap stands for this deadline
   bool in_epoll;
   bool sock_connected;  // EVFILT_SOCK: connect completed, now watching for disconnect
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
@@ -236,6 +239,22 @@ pthread_t g_epoll_thread;
 constexpr int kSockBits = 1024;
 uint64_t g_sock_connecting[kSockBits / 64];
 std::atomic<uint32_t> g_timer_seq{0};
+
+// The armed timers, nearest deadline first (under g_lock): the timer thread looks at the
+// top instead of every knote. An entry stands for its knote only while the knote's
+// timer_gen is the entry's; a timer that is set again, fires again or is dropped leaves its
+// old entry behind, taken out when it reaches the top (or when the heap is rebuilt).
+struct TimerEntry {
+  uint64_t deadline;
+  uint64_t gen;
+  int knote;
+};
+// Never destroyed: the timer thread may still run while the process exits.
+std::vector<TimerEntry>& g_timer_heap = *new std::vector<TimerEntry>();
+uint64_t g_timer_gen = 0;
+size_t g_timer_rebuilt = 0;  // the heap's size when last rebuilt
+
+bool timer_later(const TimerEntry& a, const TimerEntry& b) { return a.deadline > b.deadline; }
 pthread_t g_timer_thread;
 bool g_threads_started = false;
 
@@ -452,6 +471,32 @@ void wl_watchdog() {
   }
 }
 
+bool timer_current(const TimerEntry& e) {
+  const Knote& k = g_knotes[e.knote];
+  return k.used && k.kev.filter == EVFILT_TIMER && k.deadline && k.timer_gen == e.gen;
+}
+
+// The heap again from the knotes, when old entries outnumber the live ones.
+void timer_rebuild() {
+  g_timer_heap.clear();
+  for (int i = 0; i < g_knote_end; ++i) {
+    const Knote& k = g_knotes[i];
+    if (k.used && k.kev.filter == EVFILT_TIMER && k.deadline) g_timer_heap.push_back({k.deadline, k.timer_gen, i});
+  }
+  std::make_heap(g_timer_heap.begin(), g_timer_heap.end(), timer_later);
+  g_timer_rebuilt = g_timer_heap.size();
+}
+
+// Knote i's deadline is set: it goes on the heap. Under g_lock.
+void timer_push(int i) {
+  Knote& k = g_knotes[i];
+  k.timer_gen = ++g_timer_gen;
+  if (!k.deadline) return;
+  g_timer_heap.push_back({k.deadline, k.timer_gen, i});
+  std::push_heap(g_timer_heap.begin(), g_timer_heap.end(), timer_later);
+  if (g_timer_heap.size() > 1024 && g_timer_heap.size() > 4 * g_timer_rebuilt) timer_rebuild();
+}
+
 void* timer_main(void*) {
   uint64_t watchdog_at = 0;
   while (true) {
@@ -460,21 +505,27 @@ void* timer_main(void*) {
     {
       KevHold h;
       uint64_t now = commpage::absolute_time();
-      for (int i = 0; i < g_knote_end; ++i) {
-        Knote& k = g_knotes[i];
-        if (!k.used || k.kev.filter != EVFILT_TIMER || !k.deadline) continue;
-        if (k.deadline <= now) {
-          if (k.interval) {
-            uint64_t missed = (now - k.deadline) / k.interval + 1;
-            k.fired += static_cast<int64_t>(missed);
-            k.deadline += missed * k.interval;
-          } else {
-            k.fired += 1;
-            k.deadline = 0;
-          }
-          activate(i);
+      while (!g_timer_heap.empty()) {
+        const TimerEntry top = g_timer_heap.front();
+        if (timer_current(top) && top.deadline > now) {
+          next = top.deadline;
+          break;
         }
-        if (k.deadline && k.deadline < next) next = k.deadline;
+        std::pop_heap(g_timer_heap.begin(), g_timer_heap.end(), timer_later);
+        g_timer_heap.pop_back();
+        if (!timer_current(top)) continue;  // set again, or gone, since
+        const int i = top.knote;
+        Knote& k = g_knotes[i];
+        if (k.interval) {
+          uint64_t missed = (now - k.deadline) / k.interval + 1;
+          k.fired += static_cast<int64_t>(missed);
+          k.deadline += missed * k.interval;
+        } else {
+          k.fired += 1;
+          k.deadline = 0;
+        }
+        timer_push(i);  // the next deadline of a repeating timer
+        activate(i);
       }
     }
     // The watchdog runs once a second (this loop also turns whenever a timer is set).
@@ -588,6 +639,7 @@ void timer_set(Knote& k) {
     k.interval = (k.kev.flags & EV_ONESHOT) ? 0 : ticks;
   }
   k.fired = 0;
+  timer_push(static_cast<int>(&k - g_knotes));
   kick_timers();
 }
 
@@ -1344,6 +1396,8 @@ void reset_after_fork() {
   }
   g_knote_end = 0;
   g_free_knote_hint = 0;
+  g_timer_heap.clear();
+  g_timer_rebuilt = 0;
   for (int i = 0; i < g_kq_end; ++i) {
     Kq& q = g_kqs[i];
     if (!q.used) continue;

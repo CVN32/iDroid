@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernel/commpage.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
@@ -331,6 +332,34 @@ void threads() {
   printf("threads at once: %ld bad\n", static_cast<long>(bad));
 }
 
+// mk_timer: past the 256 timers the old list kept, armed, cancelled and armed again.
+void timers() {
+  const uint64_t before = live();
+  constexpr int kTimers = 400;
+  uint32_t t[kTimers];
+  const uint64_t ms = commpage::frequency() / 1000, now = commpage::absolute_time();
+  for (int i = 0; i < kTimers; ++i) t[i] = ipc::mk_timer_create();
+  for (int i = 0; i < 300; ++i) CHECK(ipc::mk_timer_arm(t[i], now + (40 + i % 30) * ms) == 0);
+  for (int i = 0; i < 50; ++i) {
+    uint64_t was = 0;
+    CHECK(ipc::mk_timer_cancel(t[i], &was) == 0 && was == now + (40 + i % 30) * ms);
+  }
+  for (int i = 50; i < 100; ++i) CHECK(ipc::mk_timer_arm(t[i], now + 10000 * ms) == 0);
+  usleep(250000);
+  int fired = 0, wrong = 0;
+  uint8_t out[256];
+  for (int i = 0; i < kTimers; ++i) {
+    bool got = receive(t[i], out, sizeof out, 0) == 0;
+    bool want = i >= 100 && i < 300;
+    fired += got;
+    wrong += got != want;
+  }
+  printf("timers: %d of 200 fired, %d wrong\n", fired, wrong);
+  CHECK(fired == 200 && wrong == 0);
+  for (int i = 0; i < kTimers; ++i) CHECK(ipc::mk_timer_destroy(t[i]) == 0);
+  CHECK(live() == before);
+}
+
 }  // namespace
 
 int main() {
@@ -348,6 +377,7 @@ int main() {
   short_message();
   port_set();
   threads();
+  timers();
   printf(g_failures ? "FAILED\n" : "done\n");
   return g_failures != 0;
 }
