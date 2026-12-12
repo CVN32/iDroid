@@ -18,9 +18,12 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <string>
+#include <vector>
 
 #include "gpu_link.h"
 #include "iosurface.h"
+#include "latency.h"
 #include "log.h"
 #include "shm.h"
 #include "vm.h"
@@ -211,11 +214,12 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
   const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
   alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
-  std::vector<uint8_t> large_buf;
   uint8_t* recv_buf = small_buf;
   size_t recv_cap = sizeof small_buf;
   if (!small_reply) {
-    large_buf.resize(sizeof rp + gpulink::kStructMax);
+    // A larger reply lands in this thread's buffer, made (and zeroed) once, not per call.
+    static thread_local std::vector<uint8_t> large_buf;
+    if (large_buf.size() < sizeof rp + gpulink::kStructMax) large_buf.resize(sizeof rp + gpulink::kStructMax);
     recv_buf = large_buf.data();
     recv_cap = large_buf.size();
   }
@@ -582,7 +586,8 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
     if (!log_on(Log::kFrames)) return host_method(selector, in, struct_in, struct_out_max, out, struct_out);
     // --log frames: once a second while this process calls, how many calls of the bundle's
     // went to the host and how long they took from here (the wait for completions apart: it
-    // is a thread's sleep), with the object creates and destroys (selector 0x105) named.
+    // is a thread's sleep), with the object creates and destroys (selector 0x105) named;
+    // then each selector's count and spread, the costliest first.
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     const int32_t r = host_method(selector, in, struct_in, struct_out_max, out, struct_out);
@@ -590,19 +595,36 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
     const uint64_t us = static_cast<uint64_t>((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000);
     static std::mutex note_lock;
     static uint64_t since_us = 0, calls = 0, calls_us = 0, submits = 0, submits_us = 0, longest_us = 0;
+    static std::map<uint32_t, LatencyStats>& by_selector = *new std::map<uint32_t, LatencyStats>();
     std::lock_guard<std::mutex> hold(note_lock);
     const uint64_t now_us = static_cast<uint64_t>(t1.tv_sec) * 1000000ull + static_cast<uint64_t>(t1.tv_nsec) / 1000;
+    if (!since_us) since_us = now_us;
+    by_selector[selector].add(us);
     if (selector != 0x107) {
-      if (!since_us) since_us = now_us;
       ++calls, calls_us += us;
       if (selector == 0x105) ++submits, submits_us += us;
       if (us > longest_us) longest_us = us;
-      if (now_us - since_us >= 1000000) {
-        logf("gpu calls: %llu in %llu ms took %.1f ms (longest %.1f); of them %llu creates and destroys, %.1f ms",
-             (unsigned long long)calls, (unsigned long long)((now_us - since_us) / 1000), calls_us / 1e3,
-             longest_us / 1e3, (unsigned long long)submits, submits_us / 1e3);
-        since_us = now_us, calls = calls_us = submits = submits_us = longest_us = 0;
+    }
+    if (now_us - since_us >= 1000000) {
+      logf("gpu calls: %llu in %llu ms took %.1f ms (longest %.1f); of them %llu creates and destroys, %.1f ms",
+           (unsigned long long)calls, (unsigned long long)((now_us - since_us) / 1000), calls_us / 1e3,
+           longest_us / 1e3, (unsigned long long)submits, submits_us / 1e3);
+      std::vector<std::pair<uint32_t, const LatencyStats*>> order;
+      for (const auto& [sel, st] : by_selector) order.push_back({sel, &st});
+      std::sort(order.begin(), order.end(),
+                [](const auto& a, const auto& b) { return a.second->total_us > b.second->total_us; });
+      std::string line;
+      for (size_t i = 0; i < order.size() && i < 8; ++i) {
+        const LatencyStats& st = *order[i].second;
+        char one[128];
+        snprintf(one, sizeof one, "%s%#x x%llu %.1f ms (p50 <%.2f, p99 <%.2f, max %.2f)", i ? "; " : "",
+                 order[i].first, (unsigned long long)st.count, st.total_us / 1e3, st.percentile_us(0.5) / 1e3,
+                 st.percentile_us(0.99) / 1e3, st.max_us / 1e3);
+        line += one;
       }
+      logf("gpu calls by selector: %s", line.c_str());
+      by_selector.clear();
+      since_us = now_us, calls = calls_us = submits = submits_us = longest_us = 0;
     }
     return r;
   }

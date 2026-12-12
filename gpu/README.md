@@ -226,7 +226,9 @@ one per line, which replaces the host's `-v` for that boot.
 
 - `adb shell kill -USR1 $(adb shell cat /data/local/tmp/idroid-gpu/host.pid)`: the host's
   rings, queues, each buffer's operations, the display's events and the surfaces, into
-  `host.log`. `-USR2`: every thread's frames; one at a time (sampled every 130 ms, it
+  `host.log`, then its counters since the last `-USR1`: calls by selector, control ring
+  answers by message type (pipeline creates among them) and the waits to post, each with
+  its count, total, p50, p99 and longest time. `-USR2`: every thread's frames; one at a time (sampled every 130 ms, it
   ended the host once). The app's host: `adb shell run-as dev.idroid.panel sh -c 'kill
   -USR1 $(pidof libgpuhost.so)'`, into `files/gpu-host.log`.
 - `adb shell kill -30 PID`: a guest process's threads, into `boot.log`
@@ -235,7 +237,7 @@ one per line, which replaces the host's `-v` for that boot.
 - `HOST_ENV='REIMS_VGPU_LOG=warn,reims_vgpu::trip=debug'`: the library's own times for
   each stage of a command buffer (it costs frame rate).
 - `ikernel --log frames`: besides the swaps, the calls made to the host a second, with
-  their time.
+  their time, and a line of the costliest selectors with their counts and spread.
 - `tests/guest/metaltri.m` also builds and runs on a Mac against the Mac's Metal: what a
   test expects is worth checking there before the transport is blamed.
 

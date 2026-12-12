@@ -86,6 +86,7 @@
 #include "RgfxUserClientABI.hpp"
 
 #include "gpu_link.h"
+#include "latency.h"
 
 #include "display_out.hpp"
 
@@ -524,7 +525,11 @@ class Host {
             break;
           }
           rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, rq, packet.data() + sizeof rq, rp, struct_out);
+          {
+            const auto t0 = std::chrono::steady_clock::now();
+            rp.result = call(*client, fd, rq, packet.data() + sizeof rq, rp, struct_out);
+            note(call_stats_, rq.op == gpulink::kMethod ? rq.selector : 0x10000u | rq.op, t0);
+          }
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
@@ -587,8 +592,10 @@ class Host {
     return all;
   }
 
-  // SIGUSR1: where every client's rings stand, for a guest that waits and is not answered.
+  // SIGUSR1: where every client's rings stand, for a guest that waits and is not answered;
+  // then the call and ring counters.
   void dump() {
+    dump_stats();
     {
       std::lock_guard<std::mutex> hold(lock_);
       say("display: context %u, queue %#llx, %zu event ports", display_context_,
@@ -895,21 +902,28 @@ class Host {
                uint64_t* out_seqno, Gone gone) {
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t seqno;
+    uint32_t sent_type;
+    const auto asked = std::chrono::steady_clock::now();
     {
       std::lock_guard<std::mutex> posting(post_lock_);
       RgfxMsgHeader h = {};
       memcpy(&h, message.data(), sizeof h);
       h.size = static_cast<uint32_t>(message.size());
       h.seqno = seqno = ++seqno_;
+      sent_type = h.type;
       memcpy(message.data(), &h, sizeof h);
       const uint64_t left = data - produced_ % data;
       const uint64_t pad = left < message.size() ? left : 0;
       // Room for it: the host takes the ring as it is rung.
-      for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + message.size();
-           spins++) {
+      const auto waiting = std::chrono::steady_clock::now();
+      int spins = 0;
+      for (; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + message.size(); spins++) {
         if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
         std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
       }
+      // The wait for the post lock and for room, for every post; the room alone when there was a wait.
+      note(post_wait_, 0, asked);
+      if (spins) note(post_wait_, 1, waiting);
       if (pad) {
         uint32_t words[2] = {RGFX_MSG_PAD, static_cast<uint32_t>(pad)};
         memcpy(const_cast<uint8_t*>(ring0_submit() + RGFX_RING_HEADER_SIZE + produced_ % data), words,
@@ -944,7 +958,44 @@ class Host {
     }
     if (r == kIOReturnSuccess && reply) *reply = std::move(waiters_[seqno].reply);
     waiters_.erase(seqno);
+    hold.unlock();
+    if (r == kIOReturnSuccess) note(answer_stats_, sent_type, asked);
     return r;
+  }
+
+  // ---- counters (SIGUSR1) --------------------------------------------------------------------
+
+  // One timed event, from `since` to now, under `key` of `stats`.
+  void note(std::map<uint32_t, LatencyStats>& stats, uint32_t key,
+            std::chrono::steady_clock::time_point since) {
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - since);
+    std::lock_guard<std::mutex> hold(stats_lock_);
+    stats[key].add(static_cast<uint64_t>(us.count()));
+  }
+
+  void say_stats(const char* what, const char* key_name, const std::map<uint32_t, LatencyStats>& stats) {
+    std::vector<std::pair<uint32_t, LatencyStats>> order(stats.begin(), stats.end());
+    std::sort(order.begin(), order.end(),
+              [](const auto& a, const auto& b) { return a.second.total_us > b.second.total_us; });
+    say("%s (since start or the last report, costliest first):", what);
+    for (const auto& [key, st] : order)
+      say("  %s %#x: %llu, %.1f ms in all, p50 <%.2f ms, p99 <%.2f ms, longest %.2f ms", key_name, key,
+          (unsigned long long)st.count, st.total_us / 1e3, st.percentile_us(0.5) / 1e3,
+          st.percentile_us(0.99) / 1e3, st.max_us / 1e3);
+  }
+
+  // The counters, then cleared: each report covers the time since the last.
+  void dump_stats() {
+    std::map<uint32_t, LatencyStats> calls, answers, waits;
+    {
+      std::lock_guard<std::mutex> hold(stats_lock_);
+      calls.swap(call_stats_);
+      answers.swap(answer_stats_);
+      waits.swap(post_wait_);
+    }
+    say_stats("calls by selector (0x1xxxx: other link operations)", "selector", calls);
+    say_stats("control ring answers by message type (pipeline creates among them)", "type", answers);
+    say_stats("control ring posts: 0 the wait for the ring, 1 the wait for room when full", "wait", waits);
   }
   int32_t post(std::vector<uint8_t> message, uint32_t reply_type = 0, std::vector<uint8_t>* reply = nullptr) {
     return post(std::move(message), reply_type, reply, nullptr, [] { return false; });
@@ -2830,6 +2881,8 @@ class Host {
   uint64_t consumed_ = 0;  // the control completion ring's count (the service thread's)
 
   std::mutex post_lock_;  // the control ring's producer side
+  std::mutex stats_lock_;  // the counters SIGUSR1 reports
+  std::map<uint32_t, LatencyStats> call_stats_, answer_stats_, post_wait_;
   std::mutex trace_lock_;  // --trace: the three below
   std::map<uint64_t, std::pair<uint32_t, uint32_t>> sizes_;           // a texture's width and height
   std::unordered_map<uint64_t, std::string> names_;  // a compute pipeline's function, by its object
