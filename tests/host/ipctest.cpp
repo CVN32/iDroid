@@ -6,6 +6,8 @@
 // and when it fails, and that the shared arena gets every byte back.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -360,6 +362,55 @@ void timers() {
   CHECK(live() == before);
 }
 
+
+// Port exhaustion fails soft: a task at its limits gets refusals (the rest of the system
+// keeps working), and one that keeps asking is killed alone. Each case runs in a forked
+// process as a task of its own, as a spawned guest process would.
+void limits() {
+  // Ports: refused at the per-task limit, then killed after asking on.
+  const int t = ipc::task_create_for_spawn(201, ipc::current_task());
+  CHECK(t >= 0);
+  pid_t p = fork();
+  if (p == 0) {
+    ipc::become_task(t);
+    int made = 0;
+    while (ipc::port_allocate(1)) ++made;
+    printf("limits: %d ports made before the first refusal, full %d\n", made, ipc::port_space_full());
+    if (made != 16384 || !ipc::port_space_full()) _exit(2);
+    for (int i = 0; i < 100000; ++i) ipc::port_allocate(1);
+    _exit(3);  // should have been killed
+  }
+  int st = 0;
+  waitpid(p, &st, 0);
+  CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+  printf("limits: port hog %s\n", WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL ? "killed alone" : "NOT killed");
+  ipc::task_destroy(t);
+  // The table is usable again: this task can make and free ports.
+  uint32_t a = ipc::port_allocate(1);
+  CHECK(a != 0);
+  CHECK(ipc::port_destruct(a, 0, 0) == 0);
+
+  // Names: dead names count against the name limit but make no ports.
+  const int t2 = ipc::task_create_for_spawn(202, ipc::current_task());
+  p = fork();
+  if (p == 0) {
+    ipc::become_task(t2);
+    int n = 0;
+    uint32_t last = 0;
+    while (uint32_t name = ipc::port_allocate(4)) { last = name; ++n; }
+    printf("limits: %d dead names before the first refusal\n", n);
+    if (n < 60000 || !ipc::port_space_full()) _exit(2);
+    // A freed name makes room for one more.
+    if (ipc::port_deallocate(last) != 0) _exit(4);
+    if (!ipc::port_allocate(4) || ipc::port_allocate(4)) _exit(5);
+    _exit(0);
+  }
+  waitpid(p, &st, 0);
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  if (!WIFEXITED(st) || WEXITSTATUS(st)) printf("limits: names child status %#x\n", st);
+  ipc::task_destroy(t2);
+}
+
 }  // namespace
 
 int main() {
@@ -378,6 +429,7 @@ int main() {
   port_set();
   threads();
   timers();
+  limits();
   printf(g_failures ? "FAILED\n" : "done\n");
   return g_failures != 0;
 }

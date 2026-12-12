@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <pthread.h>
+#include <signal.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -144,6 +145,10 @@ struct Port {
   int16_t ref_tasks[kInlineRefTasks];
   uint8_t nref_tasks;
   bool ref_overflow;
+  // The task whose call made the port (-1: the kernel's own), counted in its `made` while
+  // the port lives; made_pid tells a reused task slot from the one that made it.
+  int16_t made_task;
+  int32_t made_pid;
 };
 
 struct Entry {
@@ -161,6 +166,15 @@ struct Entry {
 
 constexpr uint32_t kMaxPorts = 1u << 16;
 constexpr uint32_t kMaxNames = 1u << 16;
+// Fail-soft limits. One task may make a quarter of the shared port table and fill its name
+// table but for room for rights that arrive in messages; past either, the calls that make
+// ports or names fail (KERN_RESOURCE_SHORTAGE, MACH_PORT_NULL). A task that keeps asking
+// after that many refusals is killed, alone. The last ports of the shared table are kept
+// for the kernel's own (task and thread ports), whose callers cannot fail.
+constexpr uint32_t kTaskPortLimit = kMaxPorts / 4;
+constexpr uint32_t kTaskNameLimit = kMaxNames - 4096;
+constexpr uint32_t kRefusalsBeforeKill = 256;
+constexpr uint32_t kKernelReserve = 1024;
 constexpr int kRing = 1024;
 
 struct Task {
@@ -181,6 +195,9 @@ struct Task {
   bool ever_used;               // slot has been allocated at least once
   bool timers_rescan;           // another process armed one of this task's timers: its timer
                                 // thread rebuilds its heap
+  uint32_t made;                // live ports this task's calls made (Port::made_task)
+  uint32_t nnames;              // names in use in its table
+  uint32_t refusals;            // port or name requests refused while over its limits
 };
 
 struct Ipc {
@@ -358,12 +375,19 @@ Entry* entry(uint32_t name) { return entry_in(g_task, name); }
 void free_port(uint32_t id) {
   Port& p = g->ports[id];
   if (!p.used) return;
+  if (p.made_task >= 0) {
+    Task& mk = g->tasks[p.made_task];
+    if (mk.used && mk.pid == p.made_pid && mk.made) mk.made--;
+    p.made_task = -1;
+  }
   p.used = false;
   g->port_free_q[g->port_free_tail] = id;
   g->port_free_tail = (g->port_free_tail + 1) & (kMaxPorts - 1);
 }
 
-uint32_t alloc_port(Kind kind) {
+// The kernel's own allocation (count: on behalf of the calling task): never fails while a
+// slot is free. Calls a task makes go through take_port, which keeps to the limits.
+uint32_t alloc_port(Kind kind, bool count = true) {
   uint32_t id = 0;
   if (g->port_hi < kMaxPorts) {
     id = g->port_hi++;
@@ -383,6 +407,12 @@ uint32_t alloc_port(Kind kind) {
     p.recv_task = -1;
     p.hook_task = -1;
     p.owner_task = -1;
+    p.made_task = -1;
+    if (count && g_task >= 0 && g->tasks[g_task].used) {
+      p.made_task = static_cast<int16_t>(g_task);
+      p.made_pid = g->tasks[g_task].pid;
+      g->tasks[g_task].made++;
+    }
     return id;
   }
   // Who holds the table: ports by kind and kernel-object type, and those nobody can name.
@@ -415,6 +445,7 @@ uint32_t alloc_name_in(int t, uint32_t want = 0) {
   Task& tk = g->tasks[t];
   if (want) {
     uint32_t idx = index_of(want);
+    if (!tbl[idx].used) tk.nnames++;
     tbl[idx] = {};
     tbl[idx].used = true;
     if (idx + 1 > tk.name_hi) tk.name_hi = idx + 1;
@@ -427,11 +458,52 @@ uint32_t alloc_name_in(int t, uint32_t want = 0) {
     if (!tbl[i].used) {
       tbl[i] = {};
       tbl[i].used = true;
+      tk.nnames++;
       if (i + 1 > tk.name_hi) tk.name_hi = i + 1;
       return name_of(i);
     }
   }
-  fatal("ipc: out of names");
+  return 0;  // full: the caller fails (insert_in: the right is released, the name is dead)
+}
+
+uint32_t free_ports() {
+  return (kMaxPorts - g->port_hi) + ((g->port_free_tail - g->port_free_head) & (kMaxPorts - 1));
+}
+
+// A task's request for a port (`port`) or only a name: whether it fits its limits and the
+// table's. A refusal while over its own limits counts toward killing it.
+bool room_for(int t, bool port) {
+  Task& tk = g->tasks[t];
+  const bool over = tk.nnames >= kTaskNameLimit || (port && tk.made >= kTaskPortLimit);
+  if (!over && (!port || free_ports() > kKernelReserve)) return true;
+  if (over) {
+    if (tk.refusals++ == 0)
+      logf("ikernel: pid %d is at its port limit (%u ports made, %u names): requests fail", tk.pid,
+           tk.made, tk.nnames);
+  } else {
+    logf("ikernel: port table nearly full (%u free): pid %d's request fails", free_ports(), tk.pid);
+  }
+  return false;
+}
+
+// After a refusal, outside the IPC lock: a task that kept asking ends, as one that holds
+// too many ports would on XNU, rather than the table filling for every process.
+void end_if_refused_too_often() {
+  uint32_t refused, made, nnames;
+  int32_t pid;
+  {
+    IpcHold h;
+    const Task& tk = g->tasks[g_task];
+    refused = tk.refusals;
+    made = tk.made;
+    nnames = tk.nnames;
+    pid = tk.pid;
+  }
+  if (refused < kRefusalsBeforeKill) return;
+  logf("ikernel: pid %d killed: %u port requests refused (%u ports made, %u names)", pid, refused,
+       made, nnames);
+  kill(getpid(), SIGKILL);
+  _exit(137);
 }
 
 void owner_link(int t, uint32_t id) {
@@ -517,6 +589,7 @@ void free_name_in(int t, uint32_t name) {
   detach_dn_notify(t, idx, *e);
   clear_rev(t, e->port, idx);
   *e = {};
+  if (g->tasks[t].nnames) g->tasks[t].nnames--;
   if (dn) notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name);
 }
 void free_name(uint32_t name) { free_name_in(g_task, name); }
@@ -990,8 +1063,17 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   if (!id) return 0;
   if (id == kDead || !g->ports[id].alive) return kDead;
   Port& p = g->ports[id];
+  // No name left in t: the right is released and t gets a dead name, as XNU does when a
+  // received right does not fit the receiver's space.
+  auto no_room = [&]() {
+    if (g->tasks[t].refusals++ == 0)
+      logf("ikernel: pid %d has no names left: rights sent to it arrive dead", g->tasks[t].pid);
+    release_right(id, right);
+    return kDead;
+  };
   if (right == R_SEND_ONCE) {
     uint32_t n = alloc_name_in(t);
+    if (!n) return no_room();
     Entry* e = entry_in(t, n);
     e->port = id;
     e->port_gen = p.gen;
@@ -1002,6 +1084,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   uint32_t n = idx ? name_of(idx) : 0;
   if (!n || !entry_in(t, n) || entry_in(t, n)->port != id) {
     n = alloc_name_in(t);
+    if (!n) return no_room();
     Entry* ne = entry_in(t, n);
     ne->port = id;
     ne->port_gen = p.gen;
@@ -1694,7 +1777,7 @@ int new_task(int32_t pid) {
     tk.name_hi = 0x10;
     if (static_cast<uint32_t>(t + 1) > g->task_hi) g->task_hi = static_cast<uint32_t>(t + 1);
     // Fixed names: task, host, host_priv, clock.
-    tk.task_port = alloc_port(Kind::kKobj);
+    tk.task_port = alloc_port(Kind::kKobj, false);
     g->ports[tk.task_port].kobj = mig::Kobj::kTask;
     g->ports[tk.task_port].kobj_data = static_cast<uint64_t>(t);
     struct { uint32_t name, id; } fixed[] = {{kTaskName, tk.task_port}, {kHostName, g->host_port},
@@ -2185,8 +2268,9 @@ uint64_t eventlink_signal(uint32_t name) {
   return 0;
 }
 
-uint32_t port_allocate(uint32_t right) {
-  IpcHold h;
+namespace {
+uint32_t port_allocate_held(uint32_t right) {
+  if ((right == 1 || right == 3 || right == 4) && !room_for(g_task, right != 4)) return 0;
   if (right == 1) {
     uint32_t id = alloc_port(Kind::kNormal);
     return insert(id, R_RECEIVE);
@@ -2209,20 +2293,43 @@ uint32_t port_allocate(uint32_t right) {
   }
   return 0;
 }
+}  // namespace
+
+uint32_t port_allocate(uint32_t right) {
+  uint32_t n;
+  {
+    IpcHold h;
+    n = port_allocate_held(right);
+  }
+  if (!n && right >= 1 && right <= 4) end_if_refused_too_often();
+  return n;
+}
+
+bool port_space_full() {
+  IpcHold h;
+  const Task& tk = g->tasks[g_task];
+  return tk.nnames >= kTaskNameLimit || tk.made >= kTaskPortLimit || free_ports() <= kKernelReserve;
+}
 
 uint32_t port_construct(uint64_t options_ptr, uint64_t context) {
   uint32_t flags = 0;
   if (options_ptr) memcpy(&flags, reinterpret_cast<void*>(options_ptr), 4);
-  IpcHold h;
-  uint32_t id = alloc_port(Kind::kNormal);
-  uint32_t n = insert(id, R_RECEIVE);
-  Entry* e = entry(n);
-  g->ports[id].context = context;
-  if (flags & 0x10 /*MPO_INSERT_SEND_RIGHT*/) {
-    e->send_urefs = 1;
-    g->ports[id].srights++;
-    g->ports[id].mscount++;
+  uint32_t n = 0;
+  {
+    IpcHold h;
+    if (room_for(g_task, true)) {
+      uint32_t id = alloc_port(Kind::kNormal);
+      n = insert(id, R_RECEIVE);
+      Entry* e = entry(n);
+      g->ports[id].context = context;
+      if (flags & 0x10 /*MPO_INSERT_SEND_RIGHT*/) {
+        e->send_urefs = 1;
+        g->ports[id].srights++;
+        g->ports[id].mscount++;
+      }
+    }
   }
+  if (!n) end_if_refused_too_often();
   return n;
 }
 
@@ -2817,9 +2924,13 @@ void clear_ready_hook(uint32_t name) {
 }
 
 uint32_t mk_timer_create() {
-  IpcHold h;
-  uint32_t id = alloc_port(Kind::kTimer);
-  return insert(id, R_RECEIVE);
+  uint32_t n = 0;
+  {
+    IpcHold h;
+    if (room_for(g_task, true)) n = insert(alloc_port(Kind::kTimer), R_RECEIVE);
+  }
+  if (!n) end_if_refused_too_often();
+  return n;
 }
 
 int mk_timer_destroy(uint32_t name) {

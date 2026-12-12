@@ -29,6 +29,7 @@ using namespace idroid::gen;
 
 constexpr uint64_t KERN_SUCCESS = 0;
 constexpr uint64_t KERN_INVALID_ARGUMENT = 4;
+constexpr uint64_t KERN_RESOURCE_SHORTAGE = 6;
 constexpr uint64_t KERN_FAILURE = 5;
 constexpr uint64_t KERN_NOT_SUPPORTED = 46;
 
@@ -136,13 +137,16 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     }
     case M__kernelrpc_mach_port_allocate_trap: {
       uint32_t n = ipc::port_allocate(static_cast<uint32_t>(a[1]));
-      if (!n) return KERN_INVALID_ARGUMENT;
+      if (!n) return ipc::port_space_full() ? KERN_RESOURCE_SHORTAGE : KERN_INVALID_ARGUMENT;
       put<uint32_t>(a[2], n);
       return KERN_SUCCESS;
     }
-    case M__kernelrpc_mach_port_construct_trap:  // (task, options*, context, name*)
-      put<uint32_t>(a[3], ipc::port_construct(a[1], a[2]));
+    case M__kernelrpc_mach_port_construct_trap: {  // (task, options*, context, name*)
+      uint32_t n = ipc::port_construct(a[1], a[2]);
+      if (!n) return KERN_RESOURCE_SHORTAGE;
+      put<uint32_t>(a[3], n);
       return KERN_SUCCESS;
+    }
     case M__kernelrpc_mach_port_destruct_trap:   // (task, name, srdelta, guard)
       return static_cast<uint64_t>(ipc::port_destruct(static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), a[3]));
     case M__kernelrpc_mach_port_deallocate_trap:

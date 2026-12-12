@@ -101,6 +101,10 @@ enum : uint32_t {
 
 // --- name space -------------------------------------------------------------------
 uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
+// port_allocate, port_construct and mk_timer_create return 0 when this task is at its
+// port or name limit (or the shared table is nearly full); this tells that from a bad
+// argument. A task refused many times over its limits is killed.
+bool port_space_full();
 uint32_t port_construct(uint64_t options_ptr, uint64_t context);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
 int port_deallocate(uint32_t name);
