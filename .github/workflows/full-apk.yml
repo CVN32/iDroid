@@ -140,10 +140,17 @@ jobs:
           IOS=$(xcrun --sdk iphoneos --show-sdk-path)
           MAC=$(xcrun --sdk macosx --show-sdk-path)
           if [ ! -f "$IOS/System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h" ]; then
+            # The plug-in header pulls in the rest of the macOS CoreAudio headers; copy each
+            # one the iOS SDK lacks, and leave the iOS SDK's own headers as they are.
             mkdir -p "$RUNNER_TEMP/ios-extra/CoreAudio"
-            cp "$MAC/System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h" "$RUNNER_TEMP/ios-extra/CoreAudio/"
+            for h in "$MAC/System/Library/Frameworks/CoreAudio.framework/Headers/"*.h; do
+              n=$(basename "$h")
+              [ -f "$IOS/System/Library/Frameworks/CoreAudio.framework/Headers/$n" ] && continue
+              cp "$h" "$RUNNER_TEMP/ios-extra/CoreAudio/$n"
+              echo "copied CoreAudio/$n"
+            done
             echo "CPATH=$RUNNER_TEMP/ios-extra" >> "$GITHUB_ENV"
-            echo "::warning::CoreAudio/AudioServerPlugIn.h from the macOS SDK"
+            echo "::warning::CoreAudio headers the iOS SDK lacks, from the macOS SDK"
           fi
       - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)
         run: |
