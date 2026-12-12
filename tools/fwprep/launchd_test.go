@@ -110,6 +110,47 @@ func TestDNSJob(t *testing.T) {
 	}
 }
 
+// The location daemon's job is there exactly while its binary is.
+func TestLocationJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	daemon := filepath.Join(root, "usr/libexec/idroid-locationd")
+	for _, file := range []string{cache, daemon} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, installed := range []bool{true, true, false, false} {
+		if !installed {
+			os.Remove(daemon)
+		}
+		if err := ensureOwnJobs(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		job, ok := doc["LaunchDaemons"].(map[string]any)[locationJobKey].(map[string]any)
+		if ok != installed {
+			t.Fatalf("installed=%t: location job %#v", installed, job)
+		}
+		if installed && (job["RunAtLoad"] != true || job["KeepAlive"] != true) {
+			t.Fatalf("location job does not run: %#v", job)
+		}
+	}
+}
+
 // `fwprep job` on a root an older fwprep pruned, stamped or not: chronod and the posters come
 // back, without a firmware install. v7 is the stamp an installed root carries today, the one
 // the eager chronod job has to reach.
