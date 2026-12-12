@@ -173,4 +173,22 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
+    <!-- The control dock (ControlDock): the round button over the panel and its tools. -->
+    <string name="dock_open">iOS buttons and tools</string>
+    <string name="dock_ipa">Install IPA</string>
+    <string name="dock_side">Side button</string>
+    <string name="dock_volume_up">Volume +</string>
+    <string name="dock_volume_down">Volume −</string>
+    <string name="dock_ringer_ring">Ring</string>
+    <string name="dock_ringer_silent">Silent</string>
+    <string name="dock_screenshot">Screenshot</string>
+    <string name="dock_home">Home</string>
+    <string name="dock_switcher">App switcher</string>
+    <string name="dock_edit_hint">Drag a tool out of the circle to keep it on the screen. Drop it on the round button to put it back. Tap the round button when done.</string>
+    <string name="dock_ipa_started">Installing %1$d IPA file(s) in iOS</string>
+    <string name="dock_no_picker">No app to pick files with</string>
+    <string name="settings_dock">Control toolbar</string>
+    <string name="settings_dock_on">On: a round button on the screen opens the iPhone\'s buttons and tools</string>
+    <string name="settings_dock_off">Off</string>
+
 </resources>

@@ -16,8 +16,9 @@ import android.window.OnBackInvokedDispatcher;
 
 /**
  * The iPhone (or the Apple Watch: Device) that runs on this device: boots it (Kernel) and shows its screen, on the whole
- * of this one's, with its sound. The Android volume keys are the phone's volume keys; there
- * is no side button (iOS is set not to lock: tools/fwprep/data.go).
+ * of this one's, with its sound. The Android volume keys are the phone's volume keys; the side
+ * button and the other buttons and tools are in the dock over the panel (ControlDock). iOS is
+ * set not to lock (tools/fwprep/data.go), so the side button does not lock it.
  */
 public final class MainActivity extends Activity {
     /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
@@ -41,12 +42,67 @@ public final class MainActivity extends Activity {
 
     /** The watch's case around its panel, with the Digital Crown and the side button (WatchCase). */
     private WatchCase watchCase;
+    /** The phone's buttons and iDroid's tools in a circle over its panel (ControlDock). */
+    private ControlDock dock;
+    private static final int PICK_IPA = 0x49;
 
     private android.view.View withWatchCase(PanelView panel) {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
         all.addView(watchCase = new WatchCase(this, panel, () -> link));
         return all;
+    }
+
+    private android.view.View withDock(PanelView panel) {
+        android.widget.FrameLayout all = new android.widget.FrameLayout(this);
+        all.addView(panel);
+        all.addView(dock = new ControlDock(this, () -> link, this::pickIpa));
+        return all;
+    }
+
+    /** IPA files, picked with the system's file picker, to install (the dock's IPA tool). */
+    private void pickIpa() {
+        android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                .setType("*/*")  // IPA files have no type of their own: the name decides (onActivityResult)
+                .putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(i, PICK_IPA);
+        } catch (android.content.ActivityNotFoundException e) {
+            android.widget.Toast.makeText(this, R.string.dock_no_picker, android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != PICK_IPA || result != RESULT_OK || data == null) return;
+        java.util.ArrayList<android.net.Uri> picked = new java.util.ArrayList<>();
+        if (data.getClipData() != null) {
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                android.net.Uri u = data.getClipData().getItemAt(i).getUri();
+                if (u != null) picked.add(u);
+            }
+        } else if (data.getData() != null) {
+            picked.add(data.getData());
+        }
+        android.content.ClipData clip = null;
+        for (android.net.Uri u : picked) {
+            String name = Installer.displayName(this, u);
+            // As InstallActivity: a name that is not an IPA's is left; no name, the contents decide.
+            if (name != null && !name.toLowerCase(java.util.Locale.ROOT).endsWith(".ipa")) {
+                android.widget.Toast.makeText(this, getString(R.string.ipa_not_ipa, name), android.widget.Toast.LENGTH_LONG).show();
+                continue;
+            }
+            if (clip == null) clip = android.content.ClipData.newRawUri(null, u);
+            else clip.addItem(new android.content.ClipData.Item(u));
+        }
+        if (clip == null) return;
+        android.content.Intent install = new android.content.Intent(Installer.ACTION);
+        install.setClipData(clip);
+        Installer.handle(this, install);
+        android.widget.Toast.makeText(this, getString(R.string.dock_ipa_started, clip.getItemCount()),
+                android.widget.Toast.LENGTH_SHORT).show();
     }
 
     private final Runnable reapplyImmersive = () -> {
@@ -78,7 +134,8 @@ public final class MainActivity extends Activity {
         watch = Device.current(this) == Device.WATCH;
         // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
         if (!watch) homeReady = new HomeReady(this, panel);
-        if (watch) setContentView(withWatchCase(panel)); else setContentView(panel);
+        // The watch has its buttons on its case; the phone, in the dock over its panel.
+        if (watch) setContentView(withWatchCase(panel)); else setContentView(withDock(panel));
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -281,6 +338,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        if (dock != null) dock.refreshShown();  // the setting may have changed meanwhile
     }
 
     @Override
@@ -434,6 +492,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (dock != null) dock.releaseAll();  // no button of iOS's stays held by a finger gone
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);

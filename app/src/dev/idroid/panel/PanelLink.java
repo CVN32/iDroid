@@ -139,6 +139,11 @@ final class PanelLink {
         sendRinger();
     }
 
+    /** Where the ring/silent switch is: true at ring. */
+    boolean ringing() {
+        return ringer;
+    }
+
     private void sendRinger() {  // the telephony page's Ringer key, down at ring
         send(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ringer ? 1 : 0).putInt(0));
     }
