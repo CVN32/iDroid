@@ -132,6 +132,19 @@ jobs:
 
       - name: ikernel
         run: scripts/build.sh
+      # The iOS 26 SDK has no CoreAudio/AudioServerPlugIn.h (the HAL plug-in interface the
+      # speaker's driver implements); the macOS SDK's, the same COM-style interface, stands in
+      # where the iOS SDK lacks it.
+      - name: Headers the iOS SDK lacks
+        run: |
+          IOS=$(xcrun --sdk iphoneos --show-sdk-path)
+          MAC=$(xcrun --sdk macosx --show-sdk-path)
+          if [ ! -f "$IOS/System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h" ]; then
+            mkdir -p "$RUNNER_TEMP/ios-extra/CoreAudio"
+            cp "$MAC/System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h" "$RUNNER_TEMP/ios-extra/CoreAudio/"
+            echo "CPATH=$RUNNER_TEMP/ios-extra" >> "$GITHUB_ENV"
+            echo "::warning::CoreAudio/AudioServerPlugIn.h from the macOS SDK"
+          fi
       - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)
         run: |
           scripts/build-camera.sh
