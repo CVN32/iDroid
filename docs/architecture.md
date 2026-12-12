@@ -146,6 +146,15 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
+- **Headphones' buttons (`MediaButtons.java`).** AirPods and other headphones stay
+  connected to Android, which plays iOS's sound on them (the audio link's track is on the
+  media stream). While iOS is on screen the app holds a media session that says it plays
+  while iOS plays sound, so Android gives it the headphones' media keys; each goes over the
+  panel link as the consumer page's key (play/pause `0xCD`, next `0xB5`, previous `0xB6`,
+  fast forward, rewind), and iOS's media controls answer it. When the output is about to
+  go back to the speaker (`AUDIO_BECOMING_NOISY`: headphones taken out or gone) and iOS is
+  playing, it is paused, as on an iPhone. iOS's own Bluetooth stack (`bluetoothd`) has no
+  controller: iOS does not see the headphones, only that its sound plays.
 - **Haptics (`HapticLink.java`).** iOS synthesizes its haptics as a waveform and plays it on an
   audio device with the UID `Actuator`, which the speaker's driver has too (`guest/audio`). The
   driver opens `/dev/idroid-haptic` while iOS runs that device, and `ikernel` connects it to

@@ -26,6 +26,25 @@ final class AudioLink {
     private int port = PanelLink.PORT + 1;
     private volatile Socket socket;
     private Thread thread;
+    /** When samples that were not silence last came (SystemClock.uptimeMillis), 0: none yet.
+     *  The link sends samples only while iOS's audio server runs the speaker, and it goes on
+     *  running it, silent, for a while after the last sound: silence does not count. */
+    private volatile long heardAt;
+
+    /** iOS has played sound within the last `millis` (MediaButtons: what plays now). */
+    boolean playedWithin(long millis) {
+        long at = heardAt;
+        return at != 0 && android.os.SystemClock.uptimeMillis() - at < millis;
+    }
+
+    /** Whether 16-bit little-endian samples hold more than the least bits' noise. */
+    private static boolean audible(byte[] b, int length) {
+        for (int i = 0; i + 1 < length; i += 2) {
+            int v = (short) ((b[i] & 0xff) | (b[i + 1] << 8));
+            if (v > 32 || v < -32) return true;
+        }
+        return false;
+    }
 
     synchronized void start(int port) {
         if (!running || started || port <= 0) return;
@@ -89,6 +108,7 @@ final class AudioLink {
                 int playing = rate;                     // the rate it plays at
                 while (running) {
                     in.readFully(samples);
+                    if (audible(samples, samples.length)) heardAt = android.os.SystemClock.uptimeMillis();
                     int ahead = written - track.getPlaybackHeadPosition();
                     if (ahead <= 0) {
                         // Sound starts, or the track ran dry: samples arrive a cycle of the

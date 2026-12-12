@@ -25,6 +25,7 @@ public final class MainActivity extends Activity {
 
     private PanelLink link;
     private AudioLink sound;
+    private MediaButtons buttons;  // headphones' media keys, to iOS
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private LocationLink location;      // the phone's location, for iOS's locationd
@@ -341,6 +342,11 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        if (buttons == null) buttons = new MediaButtons(this, new MediaButtons.Links() {
+            @Override public PanelLink panel() { return link; }
+            @Override public AudioLink sound() { return sound; }
+        });
+        buttons.start();
     }
 
     /**
@@ -445,6 +451,7 @@ public final class MainActivity extends Activity {
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
+        if (buttons != null) buttons.stop();
         link.stop();
         if (homeReady != null) homeReady.stop();
         link = new PanelLink(panel, this);
