@@ -41,4 +41,14 @@ void kevent_request(bool manager);
 // A workloop has events or a thread request: make sure a thread will serve it.
 void workloop_request(uint64_t id, int32_t qos);
 
+// Workqueue threads run at a Linux nice value that follows the QoS of the request they
+// serve. qos_init (first process, before any fork) reads this process's nice value and
+// how far RLIMIT_NICE lets a thread lower it again; with `enable` false, or when a thread
+// could not return to the base value after being lowered, every thread keeps the base.
+void qos_init(bool enable);
+// The nice value for QoS class `qos` (1 maintenance .. 6 user interactive; 0 or anything
+// else is default) for a process whose threads start at `base` and may go no lower than
+// `floor`. Never below floor, never above 19.
+int nice_for_qos(uint32_t qos, int base, int floor);
+
 }  // namespace idroid::threads

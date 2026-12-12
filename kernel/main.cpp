@@ -42,7 +42,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path,frames,locks] [-e KEY=VALUE]... "
-          "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
+          "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--no-qos-nice] "
           "[--scratch DIR] [--battery-socket PATH] "
           "/guest/program [args...]\n");
   exit(2);
@@ -82,6 +82,7 @@ int main(int argc, char** argv) {
   }
   const char* root = nullptr;
   const char* gpu_record = nullptr;
+  bool qos_nice = true;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
   const char* battery_socket = nullptr;
@@ -133,6 +134,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
+    else if (!strcmp(argv[i], "--no-qos-nice")) qos_nice = false;
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
@@ -168,6 +170,7 @@ int main(int argc, char** argv) {
   }
   shm::init();
   shm::set_stats(log_on(Log::kLocks));
+  threads::qos_init(qos_nice);  // before the first fork: every process starts from this value
   battery::init();  // before the first fork: every guest process reads the same report
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())

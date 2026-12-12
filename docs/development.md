@@ -100,6 +100,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
 | `--refresh HZ` | Panel refresh rate (default `60`): caps Core Animation's display beat and requests that refresh rate from Android |
+| `--no-qos-nice` | Keep every workqueue thread at the process's nice value instead of following the QoS of its work (user interactive -4 … background +10; classes above default only where `RLIMIT_NICE` allows), for comparing frame times |
 
 ## Panel link & audio link (`tools/panel.py`)
 

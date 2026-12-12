@@ -4,6 +4,7 @@
 
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -87,6 +88,7 @@ std::atomic<bool> g_manager_busy{false};  // one event manager thread at a time
 struct Worker {
   uint64_t stack_base;  // guard page at stack_base
   uint32_t port;
+  int nice = INT_MIN;  // last value set on this thread; unknown at first (threads inherit their creator's)
   std::atomic<int> wake{0};
   Request req{};
   Worker* next_idle = nullptr;
@@ -124,6 +126,32 @@ uint32_t upcall_from_priority(uint64_t pp) {
   // or libdispatch drains the ordinary root queue of that QoS and the tasks never run.
   if (pp & 0x08000000ull) f |= 0x01000000;  // _PTHREAD_PRIORITY_COOPERATIVE_FLAG -> WQ_FLAG_THREAD_COOPERATIVE
   return f;
+}
+
+// ---- QoS as nice ------------------------------------------------------------------
+
+bool g_qos_nice = false;
+int g_base_nice = 0, g_floor_nice = 0;
+std::atomic<bool> g_nice_warned{false};
+
+// The QoS class an upcall's flags carry (WQ_FLAG_THREAD_PRIO_QOS with the class in the
+// low bits); the event manager and anything without one count as default.
+uint32_t qos_of_flags(uint32_t flags) {
+  return (flags & 0x00004000) ? (flags & 0xff) : 4;
+}
+
+// On the worker's own thread, before it enters guest code for a request.
+void apply_qos(Worker& w, uint32_t flags) {
+  if (!g_qos_nice) return;
+  int n = nice_for_qos(qos_of_flags(flags), g_base_nice, g_floor_nice);
+  if (n == w.nice) return;
+  // PRIO_PROCESS with who 0 is the calling thread on Linux (nice is per thread).
+  if (setpriority(PRIO_PROCESS, 0, n) != 0) {
+    if (!g_nice_warned.exchange(true))
+      logf("ikernel: QoS: nice %d refused (%s); threads keep what they have", n, strerror(errno));
+    return;
+  }
+  w.nice = n;
 }
 
 // Registers for entering _pthread_wqthread on a worker's stack. For a KEVENT upcall the
@@ -197,6 +225,7 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
   }
   r.x[4] = flags | 0x00200000 /*TSD_BASE_SET*/ | (reuse ? 0x00020000 /*REUSE*/ : 0);
   r.x18 = self + g_reg.tsd_offset;
+  if (flags) apply_qos(const_cast<Worker&>(w), flags);
   *out = r;
   return true;
 }
@@ -356,7 +385,56 @@ void workloop_request(uint64_t id, int32_t qos) {
   start_worker(rq);
 }
 
+int nice_for_qos(uint32_t qos, int base, int floor) {
+  // Offsets from the process's own value: the interactive classes a little ahead of
+  // default, utility and background well behind it.
+  int off;
+  switch (qos) {
+    case 6: off = -4; break;   // USER_INTERACTIVE
+    case 5: off = -2; break;   // USER_INITIATED
+    case 3: off = 5; break;    // UTILITY
+    case 2: off = 10; break;   // BACKGROUND
+    case 1: off = 10; break;   // MAINTENANCE
+    default: off = 0; break;   // DEFAULT, unspecified
+  }
+  int n = base + off;
+  if (n < floor) n = floor;
+  if (n > 19) n = 19;
+  return n;
+}
+
+void qos_init(bool enable) {
+  errno = 0;
+  int base = getpriority(PRIO_PROCESS, 0);
+  if (base == -1 && errno) base = 0;
+  rlimit rl{};
+  int floor = 20;  // no RLIMIT_NICE: a thread can raise its value but never lower it
+  if (getrlimit(RLIMIT_NICE, &rl) == 0) {
+    rlim_t cur = rl.rlim_cur == RLIM_INFINITY ? 40 : rl.rlim_cur;
+    floor = 20 - static_cast<int>(cur > 40 ? 40 : cur);
+  }
+  // CAP_SYS_NICE lets a thread go below the limit; try one step past it instead of
+  // reading capabilities (raising the value back is always allowed).
+  const int past = (floor < base ? floor : base) - 1;
+  if (floor > base - 4 && past >= -20 && setpriority(PRIO_PROCESS, 0, past) == 0) {
+    setpriority(PRIO_PROCESS, 0, base);
+    floor = -20;
+  }
+  g_base_nice = base;
+  g_floor_nice = floor < -20 ? -20 : floor;
+  // A worker lowered for background work has to come back up for the next request.
+  g_qos_nice = enable && g_floor_nice <= base;
+  if (enable && !g_qos_nice)
+    logf("ikernel: QoS: nice %d, and RLIMIT_NICE allows no lower than %d: threads keep one priority",
+         base, g_floor_nice);
+  else if (g_qos_nice)
+    ILOG(kTrap, "  QoS: nice from %d, no lower than %d", base, g_floor_nice);
+}
+
 void reset_after_fork() {
+  // The child's thread inherits the nice value of the thread that forked, which may have
+  // been serving background work.
+  if (g_qos_nice) setpriority(PRIO_PROCESS, 0, g_base_nice);
   new (&g_wq_lock) Lock();
   g_idle = nullptr;
   g_nworkers = 0;
