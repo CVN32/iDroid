@@ -206,6 +206,36 @@ Sys open_haptic(int flags) {
   return host(fd);
 }
 
+// The phone's location (guest/location): the app listens while it is on the screen and sends
+// a fixed-size record for each fix Android gives it; the guest daemon hands each one to
+// locationd and writes status lines back. Only that daemon may open it: anything else in iOS
+// gets the location from locationd, behind iOS's own authorization.
+Sys open_location(int flags) {
+  if (strcmp(g_exe_path, "/usr/libexec/idroid-locationd") || (flags & O_ACCMODE) != O_RDWR)
+    return Sys::fail(d::EACCES_);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (snprintf(address.sun_path, sizeof address.sun_path, "%s/../location.sock", path::root()) >=
+      static_cast<int>(sizeof address.sun_path))
+    return Sys::fail(d::ENAMETOOLONG_);
+  int fd = socket(AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
+  if (fd < 0) return host(fd);
+  ucred peer{};
+  socklen_t peer_len = sizeof peer;
+  int err = 0;
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0)
+    err = errno;
+  else if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid())
+    err = EACCES;
+  if (err) {
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  // The app leaves with the connection open: a status line written then is EPIPE, not a signal.
+  signal(SIGPIPE, SIG_IGN);
+  return host(fd);
+}
+
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
@@ -230,6 +260,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
+  if (!strcmp(host_path, "/dev/idroid-location")) return open_location(lflags);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
     // so nothing else may hold it first.

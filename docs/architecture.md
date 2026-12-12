@@ -158,6 +158,15 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   socket. The kernel checks the peer UID and waits up to two seconds for a valid initial report
   when the app configures the socket. IOKit reads one report per request and notifies clients
   with active registrations when the gauge changes.
+- **Location (`LocationLink.java`, `guest/location/`).** While the app is on the screen it serves
+  `files/location.sock`; the guest daemon `idroid-locationd` opens `/dev/idroid-location`, which
+  ikernel connects to that socket for it alone (`open_location` in `kernel/bsd.cpp`, peer UID
+  checked). The first connection asks for Android's location permission; then each fix of
+  Android's fused location (GPS and network before Android 12) goes over as an 80-byte record,
+  and the daemon gives it to `locationd` through CoreLocation's `CLSimulationManager`, the way
+  Xcode simulates a location. iOS's apps then get it through Core Location, behind iOS's own
+  authorization (its sourceInformation calls it simulated). The daemon's status lines go to
+  `files/location.log`, which the logs' archive carries.
 - **Boot screen & icon (`BootAnimation.java`, `tools/gen_logo.py`).** While iOS has no frame
   yet, displays the iDroid logo (an Android robot with an apple on its belly).
   `BootAnimation.java` animates the robot tipping its head open and the apple hopping in,
@@ -221,6 +230,7 @@ the app's network access:
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge daemon (`idroid-dns`) for `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
+| `guest/location/` | Location daemon inside iOS: the phone's fixes to `locationd` (`scripts/build-location.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |
 | `scripts/` | build, run, boot, demo, test, and symbolication scripts; `device.sh` defines `IDROID_TARGET` (`shell`, `app` or `local`) |
