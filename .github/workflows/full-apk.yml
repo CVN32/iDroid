@@ -3,7 +3,8 @@
 # The whole app for this fork's roadmap branch, as apk.yml builds it (ikernel, fwprep, the GPU
 # path with Turnip, the speaker's driver, the camera provider, the IPA installer and the DNS
 # bridge), on a GitHub-hosted Mac: apk.yml's runner (xcode-27) is the project's own. The Xcode
-# is the newest one the image has whose iOS SDK is 27 or later (the guest parts target 27.0).
+# is the newest one the image has whose iOS SDK is 27 or later (the guest parts target 27.0),
+# or else the newest one there is.
 # Signed with the same cached test key as test-apk.yml, so it installs over that build.
 name: Full test APK (macOS)
 
@@ -21,7 +22,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-27
+    runs-on: macos-26
     timeout-minutes: 150
     env:
       RVG_COMMITTED_METALLIBS: 1
@@ -35,7 +36,13 @@ jobs:
             echo "$x: iOS SDK $v"
             [ "${v%%.*}" -ge 27 ] && best=$x
           done
-          [ -n "$best" ] || { echo "::error::no Xcode with an iOS 27 SDK on this runner"; exit 1; }
+          # No GitHub-hosted image has an iOS 27 SDK yet (macos-27 takes no jobs): the newest SDK
+          # builds the guest parts for iOS 27.0 as the scripts ask, so what iOS 27 alone declares
+          # is not available to them.
+          if [ -z "$best" ]; then
+            best=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+            echo "::warning::no iOS 27 SDK on this runner: building with $best"
+          fi
           echo "DEVELOPER_DIR=$best/Contents/Developer" >> "$GITHUB_ENV"
           echo "using $best"
       - uses: actions/checkout@v7
