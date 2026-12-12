@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "netstate.h"
 #include "log.h"
 
 namespace idroid::hostlink {
@@ -361,6 +362,8 @@ void* listen_main(void*) {
 // ---- the battery ----
 
 constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+constexpr uint32_t kNetworkMagic = 0x544e4449;  // 'IDNT'
+static_assert(sizeof(netstate::Report) == sizeof(battery::Report), "the link's records have one size");
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
@@ -375,7 +378,8 @@ bool valid_battery_report(const battery::Report& r) {
          r.charge >= -1 && r.cycles >= -1;
 }
 
-// The fuel gauge's readings, from one client at a time, for as long as the system runs.
+// The fuel gauge's readings and the network's state, from one client at a time, for as long
+// as the system runs.
 void* battery_main(void*) {
   const int ls = g_battery_listener;
   const uid_t uid = getuid();
@@ -411,6 +415,12 @@ void* battery_main(void*) {
         have = 0;
         uint32_t magic;
         memcpy(&magic, record, 4);
+        if (magic == kNetworkMagic) {
+          netstate::Report net;
+          memcpy(&net, record + 4, sizeof net);
+          netstate::report(net);
+          continue;
+        }
         if (magic != kBatteryMagic) break;
         battery::Report reading;
         memcpy(&reading, record + 4, sizeof reading);

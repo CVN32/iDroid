@@ -37,6 +37,11 @@ namespace idroid {
 extern char g_exe_path[1024];
 }
 
+namespace idroid::trap {
+void necp_before_fork();
+void necp_after_fork(bool child);
+}  // namespace idroid::trap
+
 namespace idroid::proc {
 const char* g_guest_env[16];
 int g_nguest_env = 0;
@@ -50,8 +55,10 @@ pid_t fork_guest() {
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
+  trap::necp_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  trap::necp_after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);

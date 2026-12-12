@@ -14,6 +14,7 @@
 #include <string>
 
 #include "battery.h"
+#include "netstate.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "commpage.h"
@@ -43,7 +44,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path,frames,locks] [-e KEY=VALUE]... "
           "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--no-qos-nice] "
-          "[--scratch DIR] [--battery-socket PATH] "
+          "[--scratch DIR] [--battery-socket PATH] [--no-network-link] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -119,6 +120,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
+    else if (!strcmp(argv[i], "--no-network-link")) netstate::ignore_reports();
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its
@@ -172,6 +174,7 @@ int main(int argc, char** argv) {
   shm::set_stats(log_on(Log::kLocks));
   threads::qos_init(qos_nice);  // before the first fork: every process starts from this value
   battery::init();  // before the first fork: every guest process reads the same report
+  netstate::init();  // the same for the network
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");

@@ -58,6 +58,11 @@
 // charge left in mAh and the charge cycles (-1 each: not known). The first process (launchd)
 // serves it from the start: a process reads whether there is a battery once (MobileGestalt's
 // gas-gauge-battery, from BatteryInstalled), so the first reading must come before them.
+// The same connection carries the phone's network connection (Android's default network):
+// a 40-byte record too, u32 'IDNT', then i32 each: connected (a network with Internet
+// access is up), transport (0 none, 1 Wi-Fi, 2 cellular, 3 Ethernet, 4 other), metered,
+// validated, and five zeros. It goes to kernel/netstate.h, whenever the network changes and
+// over every new connection.
 #pragma once
 #include <cstdint>
 
