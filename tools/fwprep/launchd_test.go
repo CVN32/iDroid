@@ -110,11 +110,15 @@ func TestDNSJob(t *testing.T) {
 	}
 }
 
-// The location daemon's job is there exactly while its binary is.
-func TestLocationJob(t *testing.T) {
+// The location and network daemons' jobs are there exactly while their binaries are.
+func TestLocationJob(t *testing.T) { ownDaemonJob(t, "idroid-locationd", locationJobKey) }
+
+func TestNetworkJob(t *testing.T) { ownDaemonJob(t, "idroid-netd", networkJobKey) }
+
+func ownDaemonJob(t *testing.T, binary, jobKey string) {
 	root := t.TempDir()
 	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
-	daemon := filepath.Join(root, "usr/libexec/idroid-locationd")
+	daemon := filepath.Join(root, "usr/libexec", binary)
 	for _, file := range []string{cache, daemon} {
 		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 			t.Fatal(err)
@@ -141,12 +145,12 @@ func TestLocationJob(t *testing.T) {
 		if _, err := plist.Unmarshal(raw, &doc); err != nil {
 			t.Fatal(err)
 		}
-		job, ok := doc["LaunchDaemons"].(map[string]any)[locationJobKey].(map[string]any)
+		job, ok := doc["LaunchDaemons"].(map[string]any)[jobKey].(map[string]any)
 		if ok != installed {
-			t.Fatalf("installed=%t: location job %#v", installed, job)
+			t.Fatalf("installed=%t: %s job %#v", installed, binary, job)
 		}
 		if installed && (job["RunAtLoad"] != true || job["KeepAlive"] != true) {
-			t.Fatalf("location job does not run: %#v", job)
+			t.Fatalf("%s job does not run: %#v", binary, job)
 		}
 	}
 }

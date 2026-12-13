@@ -508,6 +508,7 @@ const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.locationd.plist"
+const networkJobKey = "/System/Library/LaunchDaemons/dev.idroid.netd.plist"
 
 func installerJob() map[string]any {
 	return map[string]any{
@@ -569,9 +570,22 @@ func locationJob() map[string]any {
 	}
 }
 
+// networkJob is the network daemon's (guest/network): always running, as it keeps the phone's
+// network in configd's store for as long as iOS runs.
+func networkJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.netd",
+		"ProgramArguments": []any{"/usr/libexec/idroid-netd"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
+		"ProcessType":      "Background",
+	}
+}
+
 // ownJobs puts iDroid's jobs into a cache's LaunchDaemons: the installer always, the DNS
 // stand-in where its binary is (and mDNSResponder then gives up its service), the location
-// daemon where its binary is. Says whether anything changed.
+// and network daemons where their binaries are. Says whether anything changed.
 func ownJobs(root string, lds map[string]any) bool {
 	want := installerJob()
 	changed := !reflect.DeepEqual(lds[installerJobKey], want)
@@ -602,6 +616,15 @@ func ownJobs(root string, lds map[string]any) bool {
 		lds[locationJobKey] = job
 	} else if os.IsNotExist(err) && lds[locationJobKey] != nil {
 		delete(lds, locationJobKey)
+		changed = true
+	}
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-netd"))
+	if err == nil {
+		job := networkJob()
+		changed = changed || !reflect.DeepEqual(lds[networkJobKey], job)
+		lds[networkJobKey] = job
+	} else if os.IsNotExist(err) && lds[networkJobKey] != nil {
+		delete(lds, networkJobKey)
 		changed = true
 	}
 	return changed

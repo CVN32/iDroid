@@ -202,9 +202,22 @@ the app's network access:
   wired interface, cellular an expensive path over `pdp_ip0`, and a metered network is
   expensive. A change makes every NECP descriptor with clients readable until their changed
   results are copied (or for 3 seconds), so paths are re-evaluated. `--no-network-link`
-  goes back to one Wi-Fi `en0`, up wherever the host has an IPv4 route. The status bar and
-  Settings still show Wi-Fi off: they ask `wifid`, which needs a Wi-Fi chip that is not
-  emulated.
+  goes back to one Wi-Fi `en0`, up wherever the host has an IPv4 route.
+- The BSD layer lists the interfaces (`sysctl` `NET_RT_IFLIST`/`NET_RT_IFLIST2`, which
+  `getifaddrs` and `if_nametoindex` read, and the `SIOCGIF*` ioctls): `lo0`, `en0` (up, with
+  Android's IPv4 address while traffic goes over Wi-Fi or Ethernet) and `pdp_ip0` while it
+  goes over cellular. The app sends the network's address, prefix, gateway and DNS servers
+  with the rest; without them (`--no-network-link`) the address is the one the host's route
+  leaves from, in a /24. Routing table dumps are empty and `PF_ROUTE` sockets are not
+  served.
+- `idroid-netd` (`guest/network/`) puts that network into `configd`'s store as one service
+  (`State:/Network/Service/…/IPv4` and `DNS`, the interface's `Link` and `IPv4`), as
+  `IPConfiguration` would after a DHCP lease on a real chip. It reads `sysctl`
+  `net.idroid.network`, which waits for the next change. `configd`'s `IPMonitor` then makes
+  it the primary service, so what reads reachability from `configd`
+  (`SCNetworkReachability`, the published network information) sees the connection. The
+  status bar and Settings still show Wi-Fi off: they ask `wifid`, which needs a Wi-Fi chip
+  that is not emulated.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.

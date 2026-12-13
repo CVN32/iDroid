@@ -40,7 +40,8 @@ Still open in v0.5 and on `main`:
 - **iOS shows Wi-Fi off and no cellular service.** iOS reaches the Internet through Android's
   connection whatever these show (#96): try a page in Safari. Apps in iOS do see Android's
   connection: none in airplane mode, Wi-Fi, or cellular (as an expensive network), and when it
-  changes. iOS has no cellular modem; showing Android's Wi-Fi in iOS's status bar and Settings is
+  changes, with its address on `en0` or `pdp_ip0` and as iOS's primary network service. iOS has
+  no cellular modem; showing Android's Wi-Fi in iOS's status bar and Settings is
   #235.
 - **No network in some apps, or in all of iOS**: #210.
 - **Photos draws a photo black at full size** (its thumbnail draws): #193.
