@@ -341,6 +341,11 @@ Sys do_mmap(const uint64_t* a) {
       loader::rewrite_tpidrro(addr, (in_file < len ? in_file : len) & ~3ull);
     }
     mprotect(r, len, prot);
+    // An app's own code (its frameworks, dylibs others put into it): where, for its crash frames.
+    char guest[path::kMax];
+    if (proc::is_app() && fd_guest_path(fd, guest))
+      logf("ikernel: app pid %d maps code %s at %#llx+%#llx (file offset %#llx)", proc::self_pid(), guest,
+           (unsigned long long)addr, (unsigned long long)len, (unsigned long long)off);
   }
   vm::mark(addr, len, true);
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
@@ -1019,7 +1024,15 @@ Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
-    case B_exit: do_exit(static_cast<int>(a[0]));
+    case B_exit:
+      if (proc::is_app()) {
+        // An app that ends itself right after it opens: who called exit() (the frames' addresses
+        // against the code the app mapped, logged as it mapped it).
+        logf("ikernel: app pid %d (%s) calls exit(%d)", proc::self_pid(), g_exe_path, static_cast<int>(a[0]));
+        log_guest_frames(c.x()[29]);
+        log_crash_messages();
+      }
+      do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
       ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
@@ -1676,8 +1689,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (n == B_terminate_with_payload && static_cast<int32_t>(a[0]) != proc::self_pid()) {
         // terminate_with_payload(pid, namespace, code, payload, size, reason_string, flags):
         // another process (RunningBoard ending an app or extension): SIGKILL with a reason.
-        ILOG(kMissing, "terminate_with_payload: pid %d ends pid %d: %s", proc::self_pid(),
-             static_cast<int32_t>(a[0]), str ? gstr(str) : "");
+        // Logged always: it is how an app that quits right after it opens may have been ended
+        // (a watchdog, a launch that failed), and it is rare.
+        logf("ikernel: terminate_with_payload: pid %d (%s) ends pid %d, namespace %llu code %#llx: %s",
+             proc::self_pid(), g_exe_path, static_cast<int32_t>(a[0]), (unsigned long long)a[1],
+             (unsigned long long)a[2], str ? gstr(str) : "");
         const uint64_t k[3] = {a[0], 9, 0};
         return proc::kill(c, k);
       }

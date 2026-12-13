@@ -79,6 +79,10 @@ extern const char* g_panel_env;
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
 inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
 uint32_t persona_of_pid(int32_t pid);
+// Whether a guest path is in an installed app's bundle (/var/containers/Bundle/Application/,
+// where the IPA installer puts apps): this process's executable when null. Such processes get a
+// few lines in the log whatever --log says (start, code they map, exit), for an app that ends.
+bool is_app(const char* guest_path = nullptr);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
