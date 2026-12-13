@@ -48,9 +48,9 @@ final class GuestFiles {
     }
 
     /**
-     * Daemons an earlier build put into the root and this one leaves out (the network daemon,
-     * off while 440f554's boot failure is found): their binaries go, so `fwprep job` takes their
-     * jobs out of launchd's cache too, and the system boots as it did before they came.
+     * Daemons an earlier build put into the root that this one does not carry (the network
+     * daemon, in a build without it, such as af4486f or a build without Xcode): their binaries
+     * go, so `fwprep job` takes their jobs out of launchd's cache too.
      */
     private static final String[] RETIRED = {"idroid-netd"};
 

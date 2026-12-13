@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 11:09:16 +0000
+Subject: [PATCH] bundle: an IOSurface listener's queue, where it answers no
+ dispatchQueue
+
+An event that answers -IOSurfaceSharedEvent (this one, itself) is handed IOSurface's own
+IOSurfaceSharedEventListener by Core Animation, which on iOS 27 answers no dispatchQueue:
+notifyListener:atValue:block: sent it one, the exception ended backboardd, and launchd gave up
+on the system after the third time. The queue is asked of a listener that answers it, else read
+from its class's instance variable that holds one; none, a global queue as before.
+
+iDroid: boot failure on iOS 27 (backboardd, -[IOSurfaceSharedEventListener dispatchQueue])
+Upstream-Status: Pending
+---
+ guest/bundle/src/RgfxSharedEvent.mm | 33 ++++++++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/guest/bundle/src/RgfxSharedEvent.mm b/guest/bundle/src/RgfxSharedEvent.mm
+index 4db5180701e58fb80aaba8140b21ae358d7178e1..0aa121a7d077723bb0ea1da17549e1ceb23b34a4 100644
+--- a/guest/bundle/src/RgfxSharedEvent.mm
++++ b/guest/bundle/src/RgfxSharedEvent.mm
+@@ -11,6 +11,9 @@
+ #include "RgfxSerializer.hpp"
+ 
+ #include <mach/mach.h>
++#include <objc/runtime.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #include <mutex>
+ 
+@@ -317,6 +320,34 @@ bool rgfxSendRightOnly(mach_port_t port)
+ 	}
+ }
+ 
++// The queue a listener runs its blocks on, nil where it names none. Metal's
++// MTLSharedEventListener answers dispatchQueue. IOSurface's IOSurfaceSharedEventListener, which
++// Core Animation hands an event that answers -IOSurfaceSharedEvent (this one, itself), answers
++// no such member on iOS 27 (iDroid: backboardd ended on -[IOSurfaceSharedEventListener
++// dispatchQueue], unrecognized, and launchd gave up after three): its queue is the instance
++// variable of its class that holds one.
++static dispatch_queue_t RgfxListenerQueue(id listener)
++{
++	if (listener == nil)
++		return nil;
++	if ([listener respondsToSelector:@selector(dispatchQueue)])
++		return [(MTLSharedEventListener *)listener dispatchQueue];
++	for (Class c = object_getClass(listener); c != Nil && c != [NSObject class]; c = class_getSuperclass(c)) {
++		unsigned count = 0;
++		Ivar *ivars = class_copyIvarList(c, &count);
++		id found = nil;
++		for (unsigned i = 0; i < count && found == nil; ++i) {
++			const char *type = ivar_getTypeEncoding(ivars[i]);
++			if (type != NULL && strstr(type, "OS_dispatch_queue") != NULL)
++				found = object_getIvar(listener, ivars[i]);
++		}
++		free(ivars);
++		if (found != nil)
++			return (dispatch_queue_t)found;
++	}
++	return nil;
++}
++
+ - (void)notifyListener:(MTLSharedEventListener *)listener
+                atValue:(uint64_t)value
+                  block:(MTLSharedEventNotificationBlock)block
+@@ -338,7 +369,7 @@ bool rgfxSendRightOnly(mach_port_t port)
+ 		                    }];
+ 		return;
+ 	}
+-	dispatch_queue_t queue = listener.dispatchQueue;
++	dispatch_queue_t queue = RgfxListenerQueue(listener);
+ 	if (queue == nil)
+ 		queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+ 	MTLSharedEventNotificationBlock copied = [block copy];
+-- 
+2.43.0
+

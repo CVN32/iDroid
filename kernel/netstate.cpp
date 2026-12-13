@@ -2,6 +2,7 @@
 
 #include "netstate.h"
 
+#include <cstdio>
 #include <cstring>
 #include <new>
 
@@ -33,7 +34,8 @@ const char* transport_name(int32_t t) {
 
 bool same(const Report& a, const Report& b) {
   return a.connected == b.connected && a.transport == b.transport && a.metered == b.metered &&
-         a.validated == b.validated;
+         a.validated == b.validated && a.address == b.address && a.prefix == b.prefix &&
+         a.router == b.router && a.dns[0] == b.dns[0] && a.dns[1] == b.dns[1];
 }
 
 }  // namespace
@@ -52,6 +54,13 @@ void report(const Report& in) {
   if (r.transport == kNone) r.connected = 0;
   r.metered = in.metered ? 1 : 0;
   r.validated = in.validated ? 1 : 0;
+  if (r.connected) {  // an address without a network is no one's
+    r.address = in.address;
+    r.prefix = r.address && in.prefix >= 0 && in.prefix <= 32 ? in.prefix : 0;
+    r.router = in.router;
+    r.dns[0] = in.dns[0];
+    r.dns[1] = in.dns[1];
+  }
   uint32_t now;
   {
     shm::Hold hold(g_shared->lock);
@@ -63,8 +72,14 @@ void report(const Report& in) {
     g_shared->generation.store(now, std::memory_order_release);
   }
   shm::futex_wake_all(&g_shared->generation);
-  logf("ikernel: network: %s%s%s", r.connected ? transport_name(r.transport) : "no connection",
-       r.connected && r.metered ? ", metered" : "", r.connected && !r.validated ? ", not validated" : "");
+  char address[24] = "";
+  if (r.address) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&r.address);
+    snprintf(address, sizeof address, ", %u.%u.%u.%u/%d", b[0], b[1], b[2], b[3], r.prefix);
+  }
+  logf("ikernel: network: %s%s%s%s", r.connected ? transport_name(r.transport) : "no connection",
+       r.connected && r.metered ? ", metered" : "", r.connected && !r.validated ? ", not validated" : "",
+       address);
 }
 
 uint32_t current(Report* out) {

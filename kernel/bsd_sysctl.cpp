@@ -20,6 +20,8 @@
 
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys network_info(const uint64_t* a);
+Sys net_route_sysctl(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 namespace {
 
 namespace d = idroid::darwin;
@@ -223,6 +225,8 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+constexpr int kNetworkOid = 0x1ffe;  // net.idroid.network (kernel/bsd_net.cpp)
+constexpr char kNetworkName[] = "net.idroid.network";
 Dyn g_dyn[64];
 int g_ndyn;
 
@@ -319,8 +323,9 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
-    if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
-      int oid = kResolve4Oid;
+    const bool network = nl == sizeof(kNetworkName) - 1 && !memcmp(nm, kNetworkName, nl);
+    if (network || (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl))) {
+      int oid = network ? kNetworkOid : kResolve4Oid;
       memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
       uint64_t l = 4;
       memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
@@ -359,6 +364,11 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return Sys::ok();
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kNetworkOid) return network_info(a);
+  // CTL_NET, PF_ROUTE: the interface lists. launchd (pid 1) keeps the answer it booted with
+  // before there were any (no such sysctl), as for the interface ioctls (kernel/bsd.cpp).
+  if (n >= 2 && name[0] == 4 && name[1] == 17 && proc::self_pid() != 1)
+    return net_route_sysctl(name, n, a[2], a[3]);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -391,6 +401,7 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
+  if (a[1] == sizeof(kNetworkName) - 1 && !memcmp(nm, kNetworkName, a[1])) return network_info(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);
