@@ -52,7 +52,6 @@ Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
 void net_fd_closed(int fd);
-bool net_ifioctl(uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
@@ -341,11 +340,6 @@ Sys do_mmap(const uint64_t* a) {
       loader::rewrite_tpidrro(addr, (in_file < len ? in_file : len) & ~3ull);
     }
     mprotect(r, len, prot);
-    // An app's own code (its frameworks, dylibs others put into it): where, for its crash frames.
-    char guest[path::kMax];
-    if (proc::is_app() && fd_guest_path(fd, guest))
-      logf("ikernel: app pid %d maps code %s at %#llx+%#llx (file offset %#llx)", proc::self_pid(), guest,
-           (unsigned long long)addr, (unsigned long long)len, (unsigned long long)off);
   }
   vm::mark(addr, len, true);
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
@@ -1024,15 +1018,7 @@ Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
-    case B_exit:
-      if (proc::is_app()) {
-        // An app that ends itself right after it opens: who called exit() (the frames' addresses
-        // against the code the app mapped, logged as it mapped it).
-        logf("ikernel: app pid %d (%s) calls exit(%d)", proc::self_pid(), g_exe_path, static_cast<int>(a[0]));
-        log_guest_frames(c.x()[29]);
-        log_crash_messages();
-      }
-      do_exit(static_cast<int>(a[0]));
+    case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
       ssize_t r = read(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
@@ -1286,10 +1272,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
           return Sys::ok();
       }
-      // SIOCGIF*, SIOCSIF*. Not for launchd (pid 1): it booted with these refused (not a
-      // tty) before the interfaces were listed, and it has no use for them; 440f554, where
-      // they were answered for it too, never got past launchd.
-      if (Sys r; proc::self_pid() != 1 && net_ifioctl(static_cast<uint32_t>(a[1]), a[2], &r)) return r;
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {
         // <sys/disk.h>: the disk has 4096-byte blocks.
@@ -1692,11 +1674,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (n == B_terminate_with_payload && static_cast<int32_t>(a[0]) != proc::self_pid()) {
         // terminate_with_payload(pid, namespace, code, payload, size, reason_string, flags):
         // another process (RunningBoard ending an app or extension): SIGKILL with a reason.
-        // Logged always: it is how an app that quits right after it opens may have been ended
-        // (a watchdog, a launch that failed), and it is rare.
-        logf("ikernel: terminate_with_payload: pid %d (%s) ends pid %d, namespace %llu code %#llx: %s",
-             proc::self_pid(), g_exe_path, static_cast<int32_t>(a[0]), (unsigned long long)a[1],
-             (unsigned long long)a[2], str ? gstr(str) : "");
+        ILOG(kMissing, "terminate_with_payload: pid %d ends pid %d: %s", proc::self_pid(),
+             static_cast<int32_t>(a[0]), str ? gstr(str) : "");
         const uint64_t k[3] = {a[0], 9, 0};
         return proc::kill(c, k);
       }

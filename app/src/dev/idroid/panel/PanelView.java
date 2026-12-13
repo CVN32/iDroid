@@ -457,7 +457,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         android.text.StaticLayout detail = android.text.StaticLayout.Builder
                 .obtain(said, 0, said.length(), line, (int) room)
                 .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
-                .setMaxLines(3)
+                .setMaxLines(12)
                 .setEllipsize(android.text.TextUtils.TruncateAt.END)
                 .build();
         c.save();

@@ -69,7 +69,6 @@ final class LocationLink implements Closeable {
     private LocationManager manager;  // on handler's thread
     private final List<LocationListener> listeners = new ArrayList<>();  // on handler's thread
     private Location last;            // on handler's thread
-    private long sent;                // fixes sent on this connection, on handler's thread
 
     /** Null where the socket cannot be made: iOS goes without a location. */
     static LocationLink open(Activity a) {
@@ -219,7 +218,6 @@ final class LocationLink implements Closeable {
         if (manager != null) for (LocationListener l : listeners) manager.removeUpdates(l);
         listeners.clear();
         last = null;
-        sent = 0;
     }
 
     private final class Listener implements LocationListener {
@@ -248,9 +246,6 @@ final class LocationLink implements Closeable {
             try {
                 o.write(record);
                 o.flush();
-                if (sent++ == 0) note("first fix sent to iOS (" + l.getProvider() + ", accuracy "
-                        + (l.hasAccuracy() ? Math.round(l.getAccuracy()) + " m" : "unknown") + ", "
-                        + (System.currentTimeMillis() - l.getTime()) / 1000 + " s old)");
             } catch (IOException e) {
                 synchronized (this) { if (current != null) shutdown(current.getFileDescriptor()); }
             }

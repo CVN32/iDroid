@@ -39,11 +39,32 @@ final class GuestFiles {
         }
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         copy(c, "assets/daemons/", new File(root, "usr/libexec"));
+        retire(c, root);
         daemonJobs(c, root);
         shallowFramebuffer(root);
         timeZone(root);
         registry(c, root);
         camera(c, root);
+    }
+
+    /**
+     * Daemons an earlier build put into the root and this one leaves out (the network daemon,
+     * off while 440f554's boot failure is found): their binaries go, so `fwprep job` takes their
+     * jobs out of launchd's cache too, and the system boots as it did before they came.
+     */
+    private static final String[] RETIRED = {"idroid-netd"};
+
+    private static void retire(Context c, File root) {
+        for (String name : RETIRED) {
+            boolean bundled;
+            try (java.io.InputStream in = c.getAssets().open("daemons/" + name)) {
+                bundled = true;
+            } catch (IOException e) {
+                bundled = false;
+            }
+            File f = new File(root, "usr/libexec/" + name);
+            if (!bundled && f.exists() && !f.delete()) Log.w(TAG, "cannot remove " + f);
+        }
     }
 
     private static void camera(Context c, File root) {

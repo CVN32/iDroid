@@ -48,18 +48,71 @@ public final class MainActivity extends Activity {
     private ControlDock dock;
     private static final int PICK_IPA = 0x49;
 
+    /** "Share logs" on a boot that failed (the settings' own is behind the app icon's menu). */
+    private android.widget.Button logsButton;
+    private volatile boolean collectingLogs;
+
     private android.view.View withWatchCase(PanelView panel) {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
         all.addView(watchCase = new WatchCase(this, panel, () -> link));
-        return all;
+        return withLogsButton(all);
     }
 
     private android.view.View withDock(PanelView panel) {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
         all.addView(dock = new ControlDock(this, () -> link, this::pickIpa));
+        return withLogsButton(all);
+    }
+
+    private android.view.View withLogsButton(android.widget.FrameLayout all) {
+        logsButton = new android.widget.Button(this);
+        logsButton.setText(R.string.settings_logs);
+        logsButton.setAllCaps(false);
+        logsButton.setVisibility(android.view.View.GONE);
+        logsButton.setOnClickListener(v -> shareLogs());
+        android.widget.FrameLayout.LayoutParams at = new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL);
+        at.bottomMargin = (int) (getResources().getDisplayMetrics().density * 96);
+        all.addView(logsButton, at);
         return all;
+    }
+
+    /** The failure screen's button: shown with the failure, gone with a new boot. */
+    private void showLogsButton(boolean shown) {
+        runOnUiThread(() -> {
+            if (logsButton != null)
+                logsButton.setVisibility(shown ? android.view.View.VISIBLE : android.view.View.GONE);
+        });
+    }
+
+    /** The logs' archive (LogShare), as the settings make it, then the share sheet. */
+    private void shareLogs() {
+        if (collectingLogs) return;
+        collectingLogs = true;
+        logsButton.setText(R.string.logs_collecting);
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            java.io.File zip = null;
+            String error = null;
+            try {
+                zip = LogShare.collect(app);
+            } catch (java.io.IOException | RuntimeException e) {
+                error = String.valueOf(e.getMessage());
+            }
+            final java.io.File z = zip;
+            final String err = error;
+            runOnUiThread(() -> {
+                collectingLogs = false;
+                if (isFinishing() || isDestroyed()) return;
+                logsButton.setText(R.string.settings_logs);
+                if (z != null) LogShare.share(this, z);
+                else android.widget.Toast.makeText(this, getString(R.string.logs_failed, err),
+                        android.widget.Toast.LENGTH_LONG).show();
+            });
+        }, "logs").start();
     }
 
     /** IPA files, picked with the system's file picker, to install (the dock's IPA tool). */
@@ -378,6 +431,7 @@ public final class MainActivity extends Activity {
                 startSound.start(port + 1);
             }
             if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
+            showLogsButton(state == Kernel.State.FAILED);
             if (state == Kernel.State.FAILED)
                 panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
                         app.getString(R.string.status_failed_detail));
@@ -438,9 +492,11 @@ public final class MainActivity extends Activity {
                 android.os.SystemClock.sleep(2000);
                 if (!Kernel.ended()) continue;
                 String why = Kernel.why(app);
-                Kernel.report(boot, () -> panel.showFailure(  // unless a later boot took over
-                        Device.current(app).words(app.getString(R.string.status_failed)).toString(),
-                        why != null ? why : app.getString(R.string.status_failed_detail)));
+                Kernel.report(boot, () -> {  // unless a later boot took over
+                    panel.showFailure(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
+                            why != null ? why : app.getString(R.string.status_failed_detail));
+                    showLogsButton(true);
+                });
                 return;
             }
         }, "boot-watch");

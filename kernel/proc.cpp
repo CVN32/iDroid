@@ -297,9 +297,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // such a process does not count as sandboxed (LaunchServices lets it map its database).
   static const char* const kProfileKeys[] = {"com.apple.private.sandbox.profile:embedded",
                                              "com.apple.private.sandbox.profile", "seatbelt-profiles"};
-  bool profile = is_app(path_buf);
-  if (profile)
-    logf("ikernel: app pid %d starts: %s, executable at %#llx", self().pid, path_buf, (unsigned long long)exe.mh);
+  bool profile = strstr(path_buf, "/var/containers/Bundle/Application/") != nullptr;
   char value[128];
   for (const char* key : kProfileKeys)
     if (trap::entitlement(path_buf, key, value, sizeof value) && strcmp(value, "temporary-sandbox")) profile = true;
@@ -337,13 +335,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   idroid_enter_guest_regs(&r.x[0]);
 }
 
-bool is_app(const char* guest_path) {
-  return strstr(guest_path ? guest_path : g_exe_path, "/var/containers/Bundle/Application/") != nullptr;
-}
-
 void on_exit(int status) {
   if (!g) return;
-  if (self().pid == 1 || is_app() || log_on(Log::kLoad))
+  if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
   {
     shm::Hold h(g->lock);

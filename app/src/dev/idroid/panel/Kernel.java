@@ -161,7 +161,7 @@ final class Kernel {
                 // The system's own end is launchd's: a daemon that aborted and was started again
                 // before it says nothing of why this boot stopped.
                 if (line.contains("launchd") || line.contains("pid 1 "))
-                    return shorten(line);
+                    return shorten(line) + launchdReason(lines, i);
                 if (recent == null) recent = line;
             }
             // Nothing of launchd's: the last failure in the log, and said to be just that.
@@ -170,6 +170,24 @@ final class Kernel {
             Log.w(TAG, "cannot read the end of " + log, e);
         }
         return null;
+    }
+
+    /**
+     * What launchd said before it ended, from the lines before its end (`end`): the abort or
+     * fault ikernel wrote for it, and the messages its libraries left for the crash reporter
+     * ("launchd's message: ..."). Each on a line of its own after the end; none: "".
+     */
+    private static String launchdReason(String[] lines, int end) {
+        java.util.ArrayList<String> said = new java.util.ArrayList<>();
+        for (int k = end - 1; k >= 0 && k >= end - 400 && said.size() < 4; k--) {
+            String l = lines[k].trim();
+            boolean own = l.contains("/sbin/launchd") && !l.contains("exits, status");
+            boolean message = l.contains("'s message") || l.contains("'s signature");
+            if ((own || message) && !said.contains(l)) said.add(0, shorten(l));
+        }
+        StringBuilder b = new StringBuilder();
+        for (String l : said) b.append('\n').append(l);
+        return b.toString();
     }
 
     private static String shorten(String line) {
