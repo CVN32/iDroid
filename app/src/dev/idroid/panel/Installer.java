@@ -34,7 +34,8 @@ import java.util.zip.ZipInputStream;
 
 /**
  * Puts IPA files into iOS (InstallActivity hands them to MainActivity, which calls this).
- * The app's part is unpacking: an IPA's Payload/ goes into iOS's inbox,
+ * The app's part is unpacking, and signing what the app needs signed (MachOSign), as a
+ * sideloading tool does for a phone: an IPA's Payload/ goes into iOS's inbox,
  * /private/var/mobile/Media/iDroidInbox/NAME (written as NAME.part, renamed when whole), and
  * a byte into the FIFO .wake there wakes the installer daemon in iOS
  * (guest/installer/idroid-installd.m), which installs it: its icon appears on the Home
@@ -92,6 +93,7 @@ final class Installer {
                 toast(c, c.getString(found < 0 ? R.string.ipa_not_zip : R.string.ipa_no_payload, name));
                 return;
             }
+            sign(home, part, name);
             if (!part.renameTo(new File(inbox, entry))) throw new IOException("cannot rename " + part);
         } catch (IOException | SecurityException e) {
             Log.e(TAG, "cannot unpack " + uri, e);
@@ -101,6 +103,36 @@ final class Installer {
         }
         wake(new File(inbox, ".wake"));
     }
+
+    /**
+     * Signs what the unpacked app needs to start (MachOSign: libraries with no signature, an app
+     * without an application-identifier), and writes what it found and did into
+     * files/ipa-install.log, which the logs' archive (LogShare) carries. A failure here leaves
+     * the app as it came and is said in that log: the install goes on.
+     */
+    private static void sign(File home, File part, String name) {
+        File log = new File(home, "ipa-install.log");
+        boolean append = log.length() < INSTALL_LOG_LIMIT;  // past it, started again
+        try (java.io.PrintWriter out = new java.io.PrintWriter(new java.io.OutputStreamWriter(
+                new FileOutputStream(log, append), java.nio.charset.StandardCharsets.UTF_8))) {
+            out.println("=== " + new Date() + " " + name);
+            File[] apps = new File(part, "Payload").listFiles((d, n) -> n.endsWith(".app"));
+            if (apps == null || apps.length != 1) {
+                out.println("not one app in Payload/: the installer in iOS says why");
+                return;
+            }
+            try {
+                MachOSign.app(apps[0], new File(home, "root"), out::println);
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "cannot sign " + name, e);
+                out.println("signing stopped, the app goes in as it came: " + e);
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "no " + log, e);
+        }
+    }
+
+    private static final long INSTALL_LOG_LIMIT = 512 << 10;
 
     /** Payload/ of the IPA into `to`. 0: done; -1: not a ZIP archive; 1: no Payload/ in it. */
     private static int unpack(Context c, Uri uri, File to) throws IOException {

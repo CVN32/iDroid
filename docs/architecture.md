@@ -187,6 +187,15 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   the root; the guest daemon `dev.idroid.installd` (`guest/installer/idroid-installd.m`)
   creates its containers, moves it in, and triggers an app database rebuild so it appears on
   the last Home Screen page. Only unencrypted apps run (App Store downloads are encrypted).
+  Before that, `MachOSign.java` signs what the app needs, as a sideloading tool would for a
+  phone: an ad hoc signature for every Mach-O that has none (dyld refuses such a library, and
+  injected dylibs often have none), and for each app or extension whose entitlements lack an
+  `application-identifier`, one with it, its team identifier and a keychain group added (the
+  keychain refuses an app without them). It reports every Mach-O (signature, entitlements,
+  libraries it loads from outside the system that are not there) to `files/ipa-install.log`,
+  which Share logs carries. ikernel logs an installed app's start, the code it maps, an
+  `exit()` it calls (with frames) and a `terminate_with_payload` ending it, whatever `--log`
+  says.
 
 ## Guest networking
 
