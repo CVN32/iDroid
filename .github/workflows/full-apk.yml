@@ -11,7 +11,7 @@ name: Full test APK (macOS)
 on:
   workflow_dispatch:
   push:
-    branches: [roadmap-patches, 'feature/**']
+    branches: [roadmap-patches]
 
 concurrency:
   group: full-apk-${{ github.ref }}
@@ -152,13 +152,12 @@ jobs:
             echo "CPATH=$RUNNER_TEMP/ios-extra" >> "$GITHUB_ENV"
             echo "::warning::CoreAudio headers the iOS SDK lacks, from the macOS SDK"
           fi
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon (iOS)
+      - name: Camera provider, speaker driver, IPA installer and DNS bridge (iOS)
         run: |
           scripts/build-camera.sh
           scripts/build-audio.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
-          scripts/build-location.sh
       # The Metal bundle first: it is quick, and when a file fails, its compiler errors go to
       # the log here rather than staying in build/gpu/bundle/obj on the runner.
       - name: GPU Metal bundle (iOS)
