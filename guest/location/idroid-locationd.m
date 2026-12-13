@@ -15,11 +15,17 @@
 // says such a location is simulated by software: an app that checks it can refuse it.
 #import <CoreLocation/CoreLocation.h>
 #import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <time.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -90,7 +96,7 @@ static CLLocation* locationOf(const struct Record* r) {
                                       timestamp:when];
 }
 
-// locationd's location from now on: the one fix, held until the next.
+// locationd's location from now on: the one fix, held until the next. On the main thread.
 static void deliver(id<IDSimulation> sim, CLLocation* location) {
   [sim stopLocationSimulation];
   [sim clearSimulatedLocations];
@@ -99,30 +105,104 @@ static void deliver(id<IDSimulation> sim, CLLocation* location) {
   [sim startLocationSimulation];
 }
 
-// One connection to the app: its fixes until it goes.
-static void serve(int fd, id<IDSimulation> sim) {
+static id<IDSimulation> gSim;  // made and used on the main thread
+
+// The newest fix not yet handed to locationd; the main thread takes it (older ones are dropped:
+// locationd wants where the phone is now).
+static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+static CLLocation* gPending;  // guarded by gLock
+static int gStatusFd = -1;    // the connection, for the main thread's lines; guarded by gLock
+
+static void sayMain(const char* format, ...) __attribute__((format(printf, 1, 2)));
+static void sayMain(const char* format, ...) {
+  char line[200];
+  va_list ap;
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  pthread_mutex_lock(&gLock);  // held while writing: the reading thread closes the fd after it
+  say(gStatusFd, "%s", line);
+  pthread_mutex_unlock(&gLock);
+}
+
+static unsigned long gDelivered;  // main thread
+static time_t gReported;          // main thread
+
+static void takePending(void) {
+  pthread_mutex_lock(&gLock);
+  CLLocation* location = gPending;
+  gPending = nil;
+  pthread_mutex_unlock(&gLock);
+  if (!location) return;
+  @try {
+    deliver(gSim, location);
+  } @catch (NSException* e) {
+    sayMain("locationd refused the fix: %s", e.reason.UTF8String ?: "?");
+    return;
+  }
+  // Where, to a tenth of a degree (about 10 km): enough to tell a real place from 0,0.
+  time_t now = time(NULL);
+  if (gDelivered++ == 0 || now - gReported >= 60) {
+    gReported = now;
+    sayMain("%s fix %lu to locationd: near %.1f, %.1f, accuracy %.0f m, %.0f s old",
+            gDelivered == 1 ? "first" : "latest", gDelivered, round(location.coordinate.latitude * 10) / 10,
+            round(location.coordinate.longitude * 10) / 10, location.horizontalAccuracy,
+            -location.timestamp.timeIntervalSinceNow);
+  }
+}
+
+// One connection to the app: its fixes until it goes. On the reading thread.
+static void serve(int fd) {
+  pthread_mutex_lock(&gLock);
+  gStatusFd = fd;
+  pthread_mutex_unlock(&gLock);
   say(fd, "connected; Location Services %s", [CLLocationManager locationServicesEnabled] ? "on" : "off");
-  unsigned long delivered = 0;
   struct Record r;
+  unsigned long received = 0;
   while (readWhole(fd, &r, sizeof r)) {
     if (r.magic != kMagic) {
       say(fd, "bad record (magic %08x): connection dropped", r.magic);
-      return;
+      break;
     }
     @autoreleasepool {
       CLLocation* location = locationOf(&r);
-      if (!location) continue;
-      @try {
-        deliver(sim, location);
-      } @catch (NSException* e) {
-        say(fd, "locationd refused the fix: %s", e.reason.UTF8String ?: "?");
+      if (!location) {
+        say(fd, "record %lu has no usable position: skipped", received);
         continue;
       }
-      if (delivered++ == 0)
-        say(fd, "first fix delivered to locationd (accuracy %.0f m)", r.horizontal);
+      received++;
+      pthread_mutex_lock(&gLock);
+      bool waiting = gPending != nil;
+      gPending = location;
+      pthread_mutex_unlock(&gLock);
+      if (!waiting) dispatch_async(dispatch_get_main_queue(), ^{ takePending(); });
     }
   }
-  NSLog(@"connection ended after %lu fixes", delivered);
+  pthread_mutex_lock(&gLock);
+  gStatusFd = -1;
+  pthread_mutex_unlock(&gLock);
+  NSLog(@"connection ended after %lu fixes", received);
+}
+
+static void* connections(void* unused) {
+  (void)unused;
+  for (;;) {
+    int fd = open(kDevice, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {  // the app is not on the screen
+      sleep(3);
+      continue;
+    }
+    if (gSim)
+      serve(fd);
+    else {
+      say(fd, "CoreLocation has no usable CLSimulationManager: no location for iOS");
+      char c;
+      while (read(fd, &c, 1) > 0) { }
+    }
+    close(fd);
+    sleep(1);
+  }
+  return NULL;
 }
 
 int main(void) {
@@ -134,24 +214,16 @@ int main(void) {
     bool usable = simulation != Nil;
     for (size_t i = 0; usable && i < sizeof needed / sizeof *needed; i++)
       usable = [simulation instancesRespondToSelector:needed[i]];
-    id<IDSimulation> sim = usable ? (id<IDSimulation>)[[simulation alloc] init] : nil;
-    // launchd keeps this daemon alive: one that cannot work waits rather than coming back
-    // every ten seconds, and tells the app why each time it is there to hear it.
-    for (;;) {
-      int fd = open(kDevice, O_RDWR | O_CLOEXEC);
-      if (fd < 0) {  // the app is not on the screen
-        sleep(3);
-        continue;
-      }
-      if (sim)
-        serve(fd, sim);
-      else {
-        say(fd, "CoreLocation has no usable CLSimulationManager: no location for iOS");
-        char c;
-        while (read(fd, &c, 1) > 0) { }
-      }
-      close(fd);
-      sleep(1);
-    }
+    gSim = usable ? (id<IDSimulation>)[[simulation alloc] init] : nil;
+    NSLog(@"CLSimulationManager %s", gSim ? "ready" : "missing");
   }
+  // launchd keeps this daemon alive: one that cannot work waits rather than coming back every
+  // ten seconds, and tells the app why each time it is there to hear it.
+  pthread_t reader;
+  if (pthread_create(&reader, NULL, connections, NULL) != 0) {
+    NSLog(@"cannot start the reading thread");
+    return 1;
+  }
+  CFRunLoopRun();
+  return 0;
 }
