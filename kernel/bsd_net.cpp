@@ -1321,6 +1321,21 @@ bool net_ifioctl(uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc0306948:  // SIOCGIFXMEDIA
       break;
     default:
+      if ((cmd & 0xe000ff00u) == 0x80006900u) {
+        // A setting on an interface (_IOW('i', ...): SIOCSIFFLAGS, SIOCAIFADDR, SIOCSIFMTU and
+        // the like, struct ifreq or larger, the name first). The interfaces listed above are
+        // set up already and are the host's to change: done, as far as iOS can tell, and
+        // nothing changes. A caller that reads an interface's flags and then sets them (lo0's
+        // set-up at boot) would otherwise find the get answered and the set refused.
+        const size_t size = (cmd >> 16) & 0x1fff;
+        char name[17]{};
+        if (size < 16) return false;
+        if (!copy_in(name, arg, 16)) return *out = Sys::fail(d::EFAULT_), true;
+        const size_t count = list_interfaces(list);
+        if (!find_interface(list, count, name)) return false;
+        ILOG(kMissing, "ioctl %#x on %s: nothing to change", cmd, name);
+        return *out = Sys::ok(), true;
+      }
       return false;
   }
   const size_t size = (cmd >> 16) & 0x1fff;

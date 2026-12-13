@@ -365,7 +365,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
   if (n == 1 && name[0] == kNetworkOid) return network_info(a);
-  if (n >= 2 && name[0] == 4 && name[1] == 17) return net_route_sysctl(name, n, a[2], a[3]);  // CTL_NET, PF_ROUTE
+  // CTL_NET, PF_ROUTE: the interface lists. launchd (pid 1) keeps the answer it booted with
+  // before there were any (no such sysctl), as for the interface ioctls (kernel/bsd.cpp).
+  if (n >= 2 && name[0] == 4 && name[1] == 17 && proc::self_pid() != 1)
+    return net_route_sysctl(name, n, a[2], a[3]);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {

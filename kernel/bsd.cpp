@@ -1286,7 +1286,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
           return Sys::ok();
       }
-      if (Sys r; net_ifioctl(static_cast<uint32_t>(a[1]), a[2], &r)) return r;  // SIOCGIF*
+      // SIOCGIF*, SIOCSIF*. Not for launchd (pid 1): it booted with these refused (not a
+      // tty) before the interfaces were listed, and it has no use for them; 440f554, where
+      // they were answered for it too, never got past launchd.
+      if (Sys r; proc::self_pid() != 1 && net_ifioctl(static_cast<uint32_t>(a[1]), a[2], &r)) return r;
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {
         // <sys/disk.h>: the disk has 4096-byte blocks.
