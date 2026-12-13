@@ -74,6 +74,3 @@ index 4db5180701e58fb80aaba8140b21ae358d7178e1..0aa121a7d077723bb0ea1da17549e1ce
  	if (queue == nil)
  		queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
  	MTLSharedEventNotificationBlock copied = [block copy];
--- 
-2.43.0
-
